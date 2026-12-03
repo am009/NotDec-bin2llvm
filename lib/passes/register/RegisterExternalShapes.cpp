@@ -1096,6 +1096,197 @@ NativeExternalCallsiteShapeMap inferExternalCallShapes(
   return callsiteShapes;
 }
 
+namespace {
+
+// Strip the pointer/integer casts that appear between a value and its defining
+// memory access in lifted IR.  Both instructions and constant expressions are
+// handled: LLVM folds cast chains on globals into ConstantExpr operators.
+const llvm::Value *stripPointerAndIntCasts(const llvm::Value *value) {
+  for (unsigned depth = 0; depth < 4; ++depth) {
+    const auto *op = llvm::dyn_cast_or_null<llvm::Operator>(value);
+    if (op == nullptr) {
+      break;
+    }
+    switch (op->getOpcode()) {
+    case llvm::Instruction::IntToPtr:
+    case llvm::Instruction::PtrToInt:
+    case llvm::Instruction::BitCast:
+    case llvm::Instruction::AddrSpaceCast:
+      if (op->getNumOperands() == 0) {
+        return value;
+      }
+      value = op->getOperand(0);
+      continue;
+    default:
+      return value;
+    }
+  }
+  return value;
+}
+
+// A register read is either explicitly tagged by the lifter or loads directly
+// from a lifted register global.  Ordinary memory loads (object/vtable fields)
+// must not be mistaken for register reads when matching the vcall shape.
+bool isRegisterGlobalLoad(const llvm::LoadInst &load) {
+  if (load.getMetadata("notdec.register.access") != nullptr) {
+    return true;
+  }
+  return llvm::isa_and_nonnull<llvm::GlobalVariable>(
+      load.getPointerOperand()->stripPointerCasts());
+}
+
+// Match `load (load (reg) + const)` (and the zero-offset slot-0 form), i.e. a
+// two-level vtable dispatch whose receiver lives in a lifted register global.
+std::optional<std::pair<const llvm::LoadInst *, const llvm::GlobalVariable *>>
+matchTwoLevelVcallReceiverLoad(const llvm::CallBase &call) {
+  const auto *fnPtrLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(
+      stripPointerAndIntCasts(call.getCalledOperand()));
+  if (fnPtrLoad == nullptr || isRegisterGlobalLoad(*fnPtrLoad)) {
+    return std::nullopt;
+  }
+
+  const llvm::Value *vtablePtr =
+      stripPointerAndIntCasts(fnPtrLoad->getPointerOperand());
+  if (const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(vtablePtr)) {
+    if (binary->getOpcode() == llvm::Instruction::Add ||
+        binary->getOpcode() == llvm::Instruction::Or) {
+      const llvm::Value *left = binary->getOperand(0);
+      const llvm::Value *right = binary->getOperand(1);
+      if (llvm::isa<llvm::ConstantInt>(right)) {
+        vtablePtr = stripPointerAndIntCasts(left);
+      } else if (llvm::isa<llvm::ConstantInt>(left)) {
+        vtablePtr = stripPointerAndIntCasts(right);
+      }
+    }
+  } else if (const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+                 vtablePtr)) {
+    if (gep->hasAllConstantIndices()) {
+      vtablePtr = stripPointerAndIntCasts(gep->getPointerOperand());
+    }
+  }
+
+  const auto *vptrLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(vtablePtr);
+  if (vptrLoad == nullptr || isRegisterGlobalLoad(*vptrLoad)) {
+    return std::nullopt;
+  }
+
+  // The receiver side is deliberately strict: `*(reg)`, not `*(reg + field)`.
+  // A constant offset here is a struct member callback, not a vtable base.
+  const auto *regLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(
+      stripPointerAndIntCasts(vptrLoad->getPointerOperand()));
+  if (regLoad == nullptr) {
+    return std::nullopt;
+  }
+  const auto *regGlobal = llvm::dyn_cast<llvm::GlobalVariable>(
+      regLoad->getPointerOperand()->stripPointerCasts());
+  if (regGlobal == nullptr) {
+    return std::nullopt;
+  }
+  return std::make_pair(regLoad, regGlobal);
+}
+
+// True when the receiver register still holds the value read by regLoad at the
+// indirect call.  Only a same-block scan is attempted; cross-block freshness is
+// covered separately by ForwardedEntry evidence in the summary.
+bool isRegisterUnmodifiedBetween(const llvm::LoadInst &regLoad,
+                                 const llvm::CallBase &call,
+                                 const llvm::GlobalVariable &regGlobal) {
+  if (regLoad.getParent() != call.getParent()) {
+    return false;
+  }
+  for (const llvm::Instruction *inst = regLoad.getNextNode(); inst != nullptr;
+       inst = inst->getNextNode()) {
+    if (inst == &call) {
+      return true;
+    }
+    if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+      if (store->getPointerOperand()->stripPointerCasts() == &regGlobal) {
+        return false;
+      }
+      continue;
+    }
+    const auto *nestedCall = llvm::dyn_cast<llvm::CallBase>(inst);
+    if (nestedCall == nullptr) {
+      continue;
+    }
+    const llvm::Function *callee = nestedCall->getCalledFunction();
+    if (callee == nullptr) {
+      // An unresolved indirect call can clobber any ABI register.
+      return false;
+    }
+    llvm::StringRef name = callee->getName();
+    if (name.starts_with("notdec.partial_write.") &&
+        nestedCall->arg_size() != 0 &&
+        nestedCall->getArgOperand(0)->stripPointerCasts() == &regGlobal) {
+      return false;
+    }
+    const bool allowedHelper =
+        name.starts_with("notdec.partial_read.") ||
+        name.starts_with("notdec.partial_write.") ||
+        name == "notdec.register.native_frame.keep";
+    if (!callee->isIntrinsic() && !allowedHelper) {
+      return false;
+    }
+  }
+  return false;
+}
+
+unsigned inferTwoLevelVcallIntegerPrefix(
+    const llvm::CallBase &call,
+    llvm::ArrayRef<NativeRegisterCallsiteSlotEvidence> integerSlots) {
+  std::optional<
+      std::pair<const llvm::LoadInst *, const llvm::GlobalVariable *>>
+      matched = matchTwoLevelVcallReceiverLoad(call);
+  if (!matched.has_value()) {
+    return 0;
+  }
+  const llvm::LoadInst *regLoad = matched->first;
+  const llvm::GlobalVariable *regGlobal = matched->second;
+
+  unsigned index = 0;
+  bool found = false;
+  for (const NativeRegisterCallsiteSlotEvidence &slot : integerSlots) {
+    if (slot.Kind == NativeRegisterCallInputSlotKind::Register &&
+        slot.UnitName == regGlobal->getName()) {
+      found = true;
+      break;
+    }
+    ++index;
+  }
+  if (!found) {
+    return 0;
+  }
+
+  const NativeRegisterCallsiteSlotEvidence &receiver = integerSlots[index];
+  const bool fresh =
+      isRegisterUnmodifiedBetween(*regLoad, call, *regGlobal) ||
+      receiver.Origin == NativeRegisterCallsiteValueOrigin::ForwardedEntry;
+  if (!fresh) {
+    return 0;
+  }
+
+  // Guard the whole ABI prefix: every slot before the receiver must itself be
+  // real argument evidence, so the receiver cannot pull in an untouched entry
+  // register and manufacture a new residual register read.
+  for (unsigned k = 0; k <= index; ++k) {
+    const NativeRegisterCallsiteSlotEvidence &slot = integerSlots[k];
+    if (slot.Kind != NativeRegisterCallInputSlotKind::Register) {
+      return 0;
+    }
+    const bool isEvidence =
+        slot.Origin == NativeRegisterCallsiteValueOrigin::LocalDefinition ||
+        slot.ExplicitCopy ||
+        (slot.Origin == NativeRegisterCallsiteValueOrigin::ForwardedEntry &&
+         slot.CallerInput);
+    if (!isEvidence) {
+      return 0;
+    }
+  }
+  return index + 1;
+}
+
+} // namespace
+
 void inferIndirectCallInputs(
     const NativeRegisterSummary &baseSummary,
     std::map<const llvm::CallBase *,
@@ -1111,6 +1302,9 @@ void inferIndirectCallInputs(
     std::vector<NativeRegisterCallsiteSlotEvidence> floatSlots =
         renumberedSlotsByKind(callsite, true);
     unsigned integerCount = localDefinitionPrefix(integerSlots);
+    integerCount = std::max(
+        integerCount,
+        inferTwoLevelVcallIntegerPrefix(*callsite.Call, integerSlots));
     unsigned floatCount = localDefinitionPrefix(floatSlots);
     std::vector<NativeRegisterCallInputSlot> inputs;
     unsigned integerSeen = 0;

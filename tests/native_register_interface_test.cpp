@@ -3991,6 +3991,360 @@ bool testReachingSaveSkipsLaterSlotReuseAndRebuildsBits() {
                    "module failed verifier after reaching frame save test");
 }
 
+// Build `load (load (receiver) + slot)` and return the indirect call.  A missing
+// slot offset models the vtable slot-0 form `movq (%rdi), %rax; call *(%rax)`.
+llvm::CallInst *buildTwoLevelVcall(llvm::IRBuilder<> &builder,
+                                   llvm::GlobalVariable *receiver,
+                                   std::optional<uint64_t> slotOffset,
+                                   bool tailCall) {
+  llvm::LLVMContext &context = builder.getContext();
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *pointerType = llvm::PointerType::get(context, 0);
+  std::string registerName = receiver->getName().str();
+  llvm::Value *receiverValue =
+      loadRegister(builder, receiver, registerName,
+                   registerName + ".value");
+  llvm::Value *vtablePointer = builder.CreateIntToPtr(receiverValue, pointerType);
+  llvm::Value *vptr = builder.CreateLoad(i64Type, vtablePointer,
+                                         registerName + ".vptr");
+  llvm::Value *slot = vptr;
+  if (slotOffset.has_value()) {
+    slot = builder.CreateAdd(
+        vptr, llvm::ConstantInt::get(i64Type, *slotOffset),
+        registerName + ".slot");
+  }
+  llvm::Value *fnPointer = builder.CreateIntToPtr(slot, pointerType);
+  llvm::Value *fn = builder.CreateLoad(i64Type, fnPointer,
+                                       registerName + ".fn");
+  llvm::CallInst *call = builder.CreateCall(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false),
+      builder.CreateIntToPtr(fn, pointerType));
+  if (tailCall) {
+    call->setTailCall(true);
+  }
+  return call;
+}
+
+const llvm::CallBase *findIndirectCall(const llvm::Function &function) {
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() == nullptr) {
+      return call;
+    }
+  }
+  return nullptr;
+}
+
+// 两级解引用虚调用 `load(load(@RDI)+8)`：普通调用与 tail call 都必须把
+// @RDI 承载的对象指针作为第一个 `%RDI.arg` 实参传给被调函数，且不再残留
+// 任何 RDI 寄存器读。
+bool testTwoLevelVcallIndirectTailAndDirectPassesRdi() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-two-level-vcall-rdi", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *tailCaller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "two_level_tail_caller",
+      module);
+  llvm::IRBuilder<> tailBuilder(
+      llvm::BasicBlock::Create(context, "entry", tailCaller));
+  llvm::CallInst *tailCall =
+      buildTwoLevelVcall(tailBuilder, rdi, uint64_t{8}, true);
+  tailBuilder.CreateRetVoid();
+
+  llvm::Function *directCaller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "two_level_direct_caller",
+      module);
+  llvm::IRBuilder<> directBuilder(
+      llvm::BasicBlock::Create(context, "entry", directCaller));
+  buildTwoLevelVcall(directBuilder, rdi, uint64_t{8}, false);
+  directBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  for (llvm::StringRef name :
+       {"two_level_tail_caller", "two_level_direct_caller"}) {
+    llvm::Function *function = module.getFunction(name);
+    ok &= expect(function != nullptr, "two-level caller is missing");
+    if (function == nullptr) {
+      continue;
+    }
+    const llvm::CallBase *indirectCall = findIndirectCall(*function);
+    ok &= expect(indirectCall != nullptr,
+                 "two-level indirect call disappeared");
+    if (indirectCall != nullptr) {
+      ok &= expect(indirectCall->arg_size() == 1,
+                   "two-level indirect call did not take the receiver");
+      ok &= expect(function->arg_size() == 1,
+                   "two-level caller did not expose the receiver argument");
+      if (indirectCall->arg_size() == 1 && function->arg_size() == 1) {
+        ok &= expect(indirectCall->getArgOperand(0) == function->getArg(0),
+                     "two-level indirect call did not pass the RDI argument");
+      }
+    }
+    if (function == tailCaller) {
+      ok &= expect(indirectCall != nullptr && indirectCall->isTailCall(),
+                   "typed two-level tail call lost its marker");
+    }
+    for (const llvm::Instruction &inst : llvm::instructions(*function)) {
+      ok &= expect(!instructionTouchesRegister(inst, rdi),
+                   "two-level indirect call kept an RDI register read");
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after two-level RDI vcall");
+}
+
+// 虚表槽 0：`load(load(@RDI))` 没有中间常量偏移，也必须识别为两级虚调用并
+// 把接收者 RDI 作为实参。
+bool testTwoLevelVcallZeroOffsetSlotPassesRdi() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-two-level-vcall-slot-zero", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "two_level_slot_zero",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  buildTwoLevelVcall(builder, rdi, std::nullopt, false);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  caller = module.getFunction("two_level_slot_zero");
+  ok &= expect(caller != nullptr, "slot-zero caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectCall = findIndirectCall(*caller);
+  ok &= expect(indirectCall != nullptr,
+               "slot-zero indirect call disappeared");
+  if (indirectCall != nullptr) {
+    ok &= expect(indirectCall->arg_size() == 1,
+                 "slot-zero indirect call did not take the receiver");
+    ok &= expect(caller->arg_size() == 1,
+                 "slot-zero caller did not expose the receiver argument");
+    if (indirectCall->arg_size() == 1 && caller->arg_size() == 1) {
+      ok &= expect(indirectCall->getArgOperand(0) == caller->getArg(0),
+                   "slot-zero indirect call did not pass the RDI argument");
+    }
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    ok &= expect(!instructionTouchesRegister(inst, rdi),
+                 "slot-zero indirect call kept an RDI register read");
+  }
+  return ok && verifyOk(
+                   module, "module failed verifier after slot-zero vcall");
+}
+
+// 接收者在 RSI、但函数入口已经使用过 RDI：证据前缀必须是 (RDI, RSI)，
+// 间接调用接收两个实参且不再残留寄存器读。
+bool testTwoLevelVcallRsiWithUsedRdiPassesTwoArgs() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-two-level-vcall-rsi-used-rdi", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "two_level_rdi_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "two_level_rsi_used_rdi",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::Value *rdiValue = loadRegister(builder, rdi, "RDI", "rdi.used");
+  builder.CreateStore(rdiValue, sink);
+  buildTwoLevelVcall(builder, rsi, uint64_t{24}, false);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  caller = module.getFunction("two_level_rsi_used_rdi");
+  ok &= expect(caller != nullptr, "RSI two-level caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectCall = findIndirectCall(*caller);
+  ok &= expect(indirectCall != nullptr,
+               "RSI two-level indirect call disappeared");
+  if (indirectCall != nullptr) {
+    ok &= expect(indirectCall->arg_size() == 2,
+                 "RSI two-level indirect call did not take (RDI, RSI)");
+    ok &= expect(caller->arg_size() == 2,
+                 "RSI two-level caller did not expose two arguments");
+    if (indirectCall->arg_size() == 2 && caller->arg_size() == 2) {
+      ok &= expect(indirectCall->getArgOperand(0) == caller->getArg(0) &&
+                       indirectCall->getArgOperand(1) == caller->getArg(1),
+                   "RSI two-level indirect call did not forward both args");
+    }
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    ok &= expect(!instructionTouchesRegister(inst, rdi) &&
+                     !instructionTouchesRegister(inst, rsi),
+                 "RSI two-level indirect call kept a register read");
+  }
+  return ok && verifyOk(
+                   module, "module failed verifier after RSI vcall");
+}
+
+// 接收者在 RSI、但 RDI 从未被函数读写：前缀护栏必须拦截，不能为了凑
+// (RDI, RSI) 前缀凭空造一个 RDI 入口读。
+bool testTwoLevelVcallRsiWithUnusedRdiBlockedByGuard() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-two-level-vcall-rsi-unused-rdi", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI"});
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "two_level_rsi_unused_rdi",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  buildTwoLevelVcall(builder, rsi, uint64_t{24}, false);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  caller = module.getFunction("two_level_rsi_unused_rdi");
+  ok &= expect(caller != nullptr, "unused-RDI caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectCall = findIndirectCall(*caller);
+  ok &= expect(indirectCall != nullptr,
+               "unused-RDI indirect call disappeared");
+  if (indirectCall != nullptr) {
+    ok &= expect(indirectCall->arg_size() == 0,
+                 "guard fabricated arguments from an unused RDI entry");
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    ok &= expect(!instructionTouchesRegister(inst, rdi),
+                 "guard fabricated an RDI register read");
+  }
+  return ok && verifyOk(
+                   module, "module failed verifier after unused-RDI guard");
+}
+
+// 单级加载 `load(@RDI + 8)` 是普通回调字段，不是两级虚表解引用：不能套用
+// receiver 前缀规则，间接调用保持 0 参。
+bool testSingleLevelCallbackFieldNotTreatedAsVcall() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-single-level-callback", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "single_level_callback",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *pointerType = llvm::PointerType::get(context, 0);
+  llvm::Value *base = loadRegister(builder, rdi, "RDI", "rdi.base");
+  llvm::Value *field = builder.CreateAdd(
+      base, llvm::ConstantInt::get(i64Type, 8), "callback.field");
+  llvm::Value *fn = builder.CreateLoad(
+      i64Type, builder.CreateIntToPtr(field, pointerType), "callback.fn");
+  builder.CreateCall(voidType,
+                     builder.CreateIntToPtr(fn, pointerType), {});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  caller = module.getFunction("single_level_callback");
+  ok &= expect(caller != nullptr, "single-level caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectCall = findIndirectCall(*caller);
+  ok &= expect(indirectCall != nullptr,
+               "single-level indirect call disappeared");
+  if (indirectCall != nullptr) {
+    ok &= expect(indirectCall->arg_size() == 0,
+                 "single-level callback field was treated as a vcall");
+  }
+  return ok && verifyOk(
+                   module, "module failed verifier after single-level field");
+}
+
+// 两级加载之后、间接调用之前插入普通外部调用：RDI 会被 ABI clobber，
+// 旧的两级加载基址不能当成未改写 receiver 传给间接调用。
+bool testTwoLevelVcallBlockedByClobberBetweenLoadAndCall() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-two-level-vcall-clobber", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *clobber = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "clobber_rdi", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "two_level_clobber",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *pointerType = llvm::PointerType::get(context, 0);
+  llvm::Value *base = loadRegister(builder, rdi, "RDI", "rdi.base");
+  llvm::Value *vptr = builder.CreateLoad(
+      i64Type, builder.CreateIntToPtr(base, pointerType), "rdi.vptr");
+  llvm::Value *slot = builder.CreateAdd(
+      vptr, llvm::ConstantInt::get(i64Type, 8), "rdi.slot");
+  llvm::Value *fn = builder.CreateLoad(
+      i64Type, builder.CreateIntToPtr(slot, pointerType), "rdi.fn");
+  builder.CreateCall(clobber);
+  builder.CreateCall(voidType,
+                     builder.CreateIntToPtr(fn, pointerType), {});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  caller = module.getFunction("two_level_clobber");
+  ok &= expect(caller != nullptr, "clobber caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectCall = findIndirectCall(*caller);
+  ok &= expect(indirectCall != nullptr,
+               "clobbered two-level indirect call disappeared");
+  if (indirectCall != nullptr) {
+    ok &= expect(indirectCall->arg_size() == 0,
+                 "stale RDI base was passed across an ABI clobber");
+  }
+  return ok && verifyOk(
+                   module, "module failed verifier after vcall clobber");
+}
+
 } // namespace
 
 int main() {
@@ -4034,5 +4388,11 @@ int main() {
   ok &= testPinnedSignaturesEndToEnd();
   ok &= testCallsiteVarArgHintIntZeroEndToEnd();
   ok &= testCallsiteIndirectParamsAndReturnsEndToEnd();
+  ok &= testTwoLevelVcallIndirectTailAndDirectPassesRdi();
+  ok &= testTwoLevelVcallZeroOffsetSlotPassesRdi();
+  ok &= testTwoLevelVcallRsiWithUsedRdiPassesTwoArgs();
+  ok &= testTwoLevelVcallRsiWithUnusedRdiBlockedByGuard();
+  ok &= testSingleLevelCallbackFieldNotTreatedAsVcall();
+  ok &= testTwoLevelVcallBlockedByClobberBetweenLoadAndCall();
   return ok ? 0 : 1;
 }
