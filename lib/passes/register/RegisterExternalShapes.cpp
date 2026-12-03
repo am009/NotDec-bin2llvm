@@ -1124,6 +1124,65 @@ const llvm::Value *stripPointerAndIntCasts(const llvm::Value *value) {
   return value;
 }
 
+// Forward a scratch-register store-to-load pair inside one basic block.  The
+// lifter sometimes leaves `mov %vptr, @RAX; %rax = load @RAX` in the IR even
+// though no forwarding happened, so a value consumed through @RAX looks like an
+// entry register read.  Walking backward to the nearest write to the same
+// register global recovers the real producer; calls that may clobber the
+// register stop the walk, as does a partial write that does not cover it.
+const llvm::Value *peelSameBlockRegisterStoreLoad(const llvm::Value *value) {
+  const llvm::Value *v = stripPointerAndIntCasts(value);
+  const auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(v);
+  if (load == nullptr || load->getParent() == nullptr) {
+    return v;
+  }
+  const auto *regGlobal = llvm::dyn_cast<llvm::GlobalVariable>(
+      load->getPointerOperand()->stripPointerCasts());
+  if (regGlobal == nullptr) {
+    return v;
+  }
+  for (const llvm::Instruction *inst = load->getPrevNode(); inst != nullptr;
+       inst = inst->getPrevNode()) {
+    if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+      if (store->getPointerOperand()->stripPointerCasts() != regGlobal) {
+        continue;
+      }
+      const llvm::Value *stored = store->getValueOperand();
+      if (stored->getType() == load->getType() ||
+          stored->getType()->getPrimitiveSizeInBits() ==
+              load->getType()->getPrimitiveSizeInBits()) {
+        return stripPointerAndIntCasts(stored);
+      }
+      // A newer store of a different width owns the register; do not forward a
+      // staler value past it.
+      return v;
+    }
+    const auto *nestedCall = llvm::dyn_cast<llvm::CallBase>(inst);
+    if (nestedCall == nullptr) {
+      continue;
+    }
+    const llvm::Function *callee = nestedCall->getCalledFunction();
+    if (callee == nullptr) {
+      // An unresolved indirect call can clobber any ABI register.
+      return v;
+    }
+    llvm::StringRef name = callee->getName();
+    if (name.starts_with("notdec.partial_write.") &&
+        nestedCall->arg_size() != 0 &&
+        nestedCall->getArgOperand(0)->stripPointerCasts() == regGlobal) {
+      return v;
+    }
+    const bool allowedHelper =
+        name.starts_with("notdec.partial_read.") ||
+        name.starts_with("notdec.partial_write.") ||
+        name == "notdec.register.native_frame.keep";
+    if (!callee->isIntrinsic() && !allowedHelper) {
+      return v;
+    }
+  }
+  return v;
+}
+
 // A register read is either explicitly tagged by the lifter or loads directly
 // from a lifted register global.  Ordinary memory loads (object/vtable fields)
 // must not be mistaken for register reads when matching the vcall shape.
@@ -1139,14 +1198,16 @@ bool isRegisterGlobalLoad(const llvm::LoadInst &load) {
 // two-level vtable dispatch whose receiver lives in a lifted register global.
 std::optional<std::pair<const llvm::LoadInst *, const llvm::GlobalVariable *>>
 matchTwoLevelVcallReceiverLoad(const llvm::CallBase &call) {
+  const llvm::Value *called =
+      peelSameBlockRegisterStoreLoad(call.getCalledOperand());
   const auto *fnPtrLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(
-      stripPointerAndIntCasts(call.getCalledOperand()));
+      stripPointerAndIntCasts(called));
   if (fnPtrLoad == nullptr || isRegisterGlobalLoad(*fnPtrLoad)) {
     return std::nullopt;
   }
 
-  const llvm::Value *vtablePtr =
-      stripPointerAndIntCasts(fnPtrLoad->getPointerOperand());
+  const llvm::Value *vtablePtr = peelSameBlockRegisterStoreLoad(
+      stripPointerAndIntCasts(fnPtrLoad->getPointerOperand()));
   if (const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(vtablePtr)) {
     if (binary->getOpcode() == llvm::Instruction::Add ||
         binary->getOpcode() == llvm::Instruction::Or) {
@@ -1164,6 +1225,9 @@ matchTwoLevelVcallReceiverLoad(const llvm::CallBase &call) {
       vtablePtr = stripPointerAndIntCasts(gep->getPointerOperand());
     }
   }
+  // Peel again after removing the constant slot offset: the scratch register
+  // may hold the already-offset vtable pointer (`store (add vptr, 80), @RAX`).
+  vtablePtr = peelSameBlockRegisterStoreLoad(vtablePtr);
 
   const auto *vptrLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(vtablePtr);
   if (vptrLoad == nullptr || isRegisterGlobalLoad(*vptrLoad)) {

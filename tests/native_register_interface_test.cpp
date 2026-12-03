@@ -4345,6 +4345,73 @@ bool testTwoLevelVcallBlockedByClobberBetweenLoadAndCall() {
                    module, "module failed verifier after vcall clobber");
 }
 
+// 同基本块内未前向的临时寄存器 store-to-load（hexx64 FUN_4f870）：
+//   %vptr = load(inttoptr(%RDI)); store %vptr, @RAX; %rax = load @RAX;
+//   %fn = load(inttoptr(%rax + 56)); call %fn()
+// 匹配两级虚调用时必须穿透 @RAX 的 store-to-load，仍把 RDI 接收者作为
+// `%RDI.arg` 传给间接调用，且重写后不残留寄存器读。
+bool testTwoLevelVcallThroughScratchRegisterStoreLoad() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-two-level-vcall-scratch-register", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "two_level_scratch_register", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  llvm::Type *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::Type *pointerType = llvm::PointerType::get(context, 0);
+  llvm::Value *receiver = loadRegister(builder, rdi, "RDI", "rdi.value");
+  llvm::Value *vptr = builder.CreateLoad(
+      i64Type, builder.CreateIntToPtr(receiver, pointerType), "rdi.vptr");
+  storeRegister(builder, rax, vptr, "RAX");
+  llvm::Value *scratch = loadRegister(builder, rax, "RAX", "rax.scratch");
+  llvm::Value *slot = builder.CreateAdd(
+      scratch, llvm::ConstantInt::get(i64Type, 56), "rax.slot");
+  llvm::Value *fn = builder.CreateLoad(
+      i64Type, builder.CreateIntToPtr(slot, pointerType), "rax.fn");
+  builder.CreateCall(voidType, builder.CreateIntToPtr(fn, pointerType));
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  caller = module.getFunction("two_level_scratch_register");
+  ok &= expect(caller != nullptr, "scratch-register caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallBase *indirectCall = findIndirectCall(*caller);
+  ok &= expect(indirectCall != nullptr,
+               "scratch-register indirect call disappeared");
+  if (indirectCall != nullptr) {
+    ok &= expect(indirectCall->arg_size() == 1,
+                 "scratch-register indirect call did not take the receiver");
+    ok &= expect(
+        caller->arg_size() == 1,
+        "scratch-register caller did not expose the receiver argument");
+    if (indirectCall->arg_size() == 1 && caller->arg_size() == 1) {
+      ok &= expect(
+          indirectCall->getArgOperand(0) == caller->getArg(0),
+          "scratch-register indirect call did not pass the RDI argument");
+    }
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(*caller)) {
+    ok &= expect(!instructionTouchesRegister(inst, rdi) &&
+                     !instructionTouchesRegister(inst, rax),
+                 "scratch-register two-level call kept a register read");
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after scratch-register vcall");
+}
+
 } // namespace
 
 int main() {
@@ -4394,5 +4461,6 @@ int main() {
   ok &= testTwoLevelVcallRsiWithUnusedRdiBlockedByGuard();
   ok &= testSingleLevelCallbackFieldNotTreatedAsVcall();
   ok &= testTwoLevelVcallBlockedByClobberBetweenLoadAndCall();
+  ok &= testTwoLevelVcallThroughScratchRegisterStoreLoad();
   return ok ? 0 : 1;
 }
