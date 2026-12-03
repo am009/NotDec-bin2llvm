@@ -8,6 +8,7 @@
 #include "notdec-bin2llvm/passes/stack/NativeStackCanaryCleanup.h"
 #include "notdec-bin2llvm/passes/vararg/NativeVarArgRewrite.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/IR/Constants.h"
@@ -16,6 +17,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Format.h"
@@ -31,6 +33,7 @@
 #include "llvm/Transforms/Utils/Local.h"
 
 #include <map>
+#include <set>
 #include <string>
 
 namespace notdec::bin2llvm {
@@ -322,6 +325,139 @@ void runLocalSimplification(llvm::Module &module) {
 
 namespace {
 
+std::set<std::string> readPreservedFunctionNames(const llvm::Module &module) {
+  std::set<std::string> names;
+  const llvm::NamedMDNode *named =
+      module.getNamedMetadata("notdec.preserved.functions");
+  if (named == nullptr) {
+    return names;
+  }
+  for (const llvm::MDNode *node : named->operands()) {
+    if (node == nullptr || node->getNumOperands() != 1) {
+      continue;
+    }
+    if (auto *text =
+            llvm::dyn_cast<llvm::MDString>(node->getOperand(0).get())) {
+      names.insert(text->getString().str());
+    }
+  }
+  return names;
+}
+
+// 纯外部转发 thunk：无参数、void 返回、单基本块、块内只有一条无参 void
+// 直接调用和一条无返回值终止指令。目标可以是外部声明，也可以沿有限深度的
+// 纯 thunk 链最终落到外部声明；visited 防止环。
+llvm::Function *pureExternalThunkTarget(llvm::Function &function) {
+  llvm::SmallPtrSet<llvm::Function *, 8> visited;
+  llvm::Function *current = &function;
+  while (true) {
+    if (!visited.insert(current).second) {
+      return nullptr;
+    }
+    if (current->isDeclaration() || current->isIntrinsic() ||
+        current->getName().starts_with("notdec.") || !current->arg_empty() ||
+        !current->getReturnType()->isVoidTy() || current->size() != 1) {
+      return nullptr;
+    }
+    llvm::CallInst *forwardCall = nullptr;
+    bool sawTerminator = false;
+    for (llvm::Instruction &inst : current->getEntryBlock()) {
+      if (inst.isDebugOrPseudoInst()) {
+        continue;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+        if (forwardCall != nullptr) {
+          return nullptr;
+        }
+        forwardCall = call;
+        continue;
+      }
+      if (inst.isTerminator()) {
+        if (sawTerminator) {
+          return nullptr;
+        }
+        sawTerminator = true;
+        if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+          if (ret->getReturnValue() != nullptr) {
+            return nullptr;
+          }
+        } else if (!llvm::isa<llvm::UnreachableInst>(&inst)) {
+          return nullptr;
+        }
+        continue;
+      }
+      return nullptr;
+    }
+    if (forwardCall == nullptr || !sawTerminator) {
+      return nullptr;
+    }
+    llvm::Function *target = forwardCall->getCalledFunction();
+    if (target == nullptr || target == current || target->isIntrinsic() ||
+        target->getName().starts_with("notdec.") || !forwardCall->arg_empty() ||
+        !target->arg_empty() || !target->getReturnType()->isVoidTy() ||
+        forwardCall->getFunctionType() != target->getFunctionType()) {
+      return nullptr;
+    }
+    if (target->isDeclaration()) {
+      return target;
+    }
+    current = target;
+  }
+}
+
+// 把所有纯外部 thunk 的直接调用点改写成对最终外部声明的调用。死 thunk
+// 只有在内部链接、无剩余使用、未被 preserved、未被 pin 时才删除；被取地址
+// 或被显式保留的定义必须留下。
+unsigned forwardPureExternalThunks(llvm::Module &module) {
+  std::vector<std::pair<llvm::Function *, llvm::Function *>> thunks;
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    if (llvm::Function *target = pureExternalThunkTarget(function)) {
+      thunks.emplace_back(&function, target);
+    }
+  }
+
+  unsigned forwardedCalls = 0;
+  std::set<llvm::Function *> forwardedThunks;
+  for (const auto &[thunk, target] : thunks) {
+    std::vector<llvm::CallBase *> calls;
+    for (llvm::Use &use : thunk->uses()) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(use.getUser());
+      if (call == nullptr || !call->isCallee(&use) || !call->arg_empty() ||
+          call->getFunctionType() != target->getFunctionType()) {
+        continue;
+      }
+      calls.push_back(call);
+    }
+    if (calls.empty()) {
+      continue;
+    }
+    forwardedThunks.insert(thunk);
+    for (llvm::CallBase *call : calls) {
+      call->setCalledFunction(target);
+      ++forwardedCalls;
+    }
+  }
+
+  std::set<std::string> preserved = readPreservedFunctionNames(module);
+  for (const auto &[thunk, target] : thunks) {
+    (void)target;
+    // 只删除因本次转发而变死的 thunk。转发前就没有任何调用点的函数即使形状
+    // 相同也不动：它可能是用户显式构造、仍在后续阶段/工具中使用的定义。
+    if (forwardedThunks.count(thunk) == 0) {
+      continue;
+    }
+    if (thunk->hasLocalLinkage() && thunk->use_empty() &&
+        preserved.count(thunk->getName().str()) == 0 &&
+        !thunk->hasMetadata("notdec.register.pinned")) {
+      thunk->eraseFromParent();
+    }
+  }
+  return forwardedCalls;
+}
+
 // NativeVarArgRewrite 只挂 !notdec.vararg / 插 va_start，改签名留给接口重建。
 // 但 va_start 要求所在函数本身是变参的：在局部阶段先把带 metadata 的函数
 // 换成"同样的参数 + ..."的新函数对象，调用点同步改，模块才能过 verify。
@@ -407,6 +543,13 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   // 变参提示在结构规整之前挂到真实调用指令上：此时还没有 call_in/call_out
   // 边界 helper 干扰 occurrence，block 名也还是用户配置里看到的名字。
   attachCallsiteVarArgHintMetadata(module, options.CallsiteHints);
+  // 纯外部转发 thunk 必须在外部调用形状推断之前消掉：否则 thunk 的 0 参调用
+  // 会把外部 callee 的元数拖成 0，调用者写入的寄存器证据也传不进真实调用点。
+  // 转发后若目标已知 noreturn，调用者自身也要按同样的规则截断。
+  if (options.RunPreNormalization && forwardPureExternalThunks(module) > 0) {
+    truncateKnownNoReturnCalls(module, externalPrototypes, nullptr,
+                               &declaredNoReturnFunctions);
+  }
   printLocalTiming("noreturn-truncation", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();
 

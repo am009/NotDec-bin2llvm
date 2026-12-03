@@ -740,6 +740,350 @@ bool testIndirectInputLowBitsSurviveCallInClobberFilter() {
                     "module failed verifier after mixed low32 indirect input");
 }
 
+// 内部链接纯外部 thunk 的直接调用点应转发到真实外部声明，死 thunk 删除；
+// 调用者写入的 RDI 必须同时落到 !notdec.external_inputs 和 call_in 锚点。
+bool testPureExternalThunkDirectCallsForwarded() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-pure-external-thunk", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "pure_thunk_ext", module);
+  llvm::Function *thunk = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "pure_external_thunk",
+      module);
+  llvm::BasicBlock *thunkEntry =
+      llvm::BasicBlock::Create(context, "entry", thunk);
+  llvm::IRBuilder<> thunkBuilder(thunkEntry);
+  thunkBuilder.CreateCall(external);
+  thunkBuilder.CreateRetVoid();
+
+  llvm::Function *caller =
+      llvm::Function::Create(voidType, llvm::GlobalValue::InternalLinkage,
+                             "pure_thunk_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(rdi->getValueType(), 42),
+                "RDI");
+  builder.CreateCall(thunk);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  caller = module.getFunction("pure_thunk_caller");
+  bool ok = expect(caller != nullptr, "pure thunk caller is missing");
+  ok &= expect(module.getFunction("pure_external_thunk") == nullptr,
+               "dead pure external thunk was not erased");
+  if (caller == nullptr) {
+    return false;
+  }
+  bool sawForwardedCall = false;
+  bool sawCallIn = false;
+  for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    if (call->getCalledFunction() == external) {
+      sawForwardedCall = true;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (info &&
+        info->Kind == notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn &&
+        info->Global == rdi) {
+      sawCallIn = true;
+    }
+  }
+  ok &= expect(sawForwardedCall,
+               "pure external thunk call was not forwarded to @pure_thunk_ext");
+  ok &= expect(sawCallIn,
+               "forwarded external call has no RDI call_in evidence");
+
+  bool sawExternalRdiInput = false;
+  if (llvm::NamedMDNode *named =
+          module.getNamedMetadata("notdec.external_inputs")) {
+    for (llvm::MDNode *node : named->operands()) {
+      bool calleeMatches = false;
+      bool inputsMatch = false;
+      for (const llvm::MDOperand &operand : node->operands()) {
+        auto *text = llvm::dyn_cast_or_null<llvm::MDString>(operand.get());
+        if (text == nullptr) {
+          continue;
+        }
+        llvm::StringRef value = text->getString();
+        if (value == "callee=pure_thunk_ext") {
+          calleeMatches = true;
+        }
+        if (value.starts_with("inputs=") && value.contains("RDI")) {
+          inputsMatch = true;
+        }
+      }
+      if (calleeMatches && inputsMatch) {
+        sawExternalRdiInput = true;
+      }
+    }
+  }
+  ok &= expect(
+      sawExternalRdiInput,
+      "!notdec.external_inputs does not record RDI for @pure_thunk_ext");
+  return ok && verifyOk(
+                    module,
+                    "module failed verifier after pure thunk forward test");
+}
+
+// 被 notdec.preserved.functions 或全局变量取地址引用的纯外部 thunk：直接
+// 调用仍要转发，但 thunk 定义必须保留。
+bool testPreservedOrAddressTakenExternalThunkKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-preserved-external-thunk", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "kept_thunk_ext", module);
+  auto createThunk = [&](llvm::StringRef name) {
+    llvm::Function *thunk = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", thunk);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCall(external);
+    builder.CreateRetVoid();
+    return thunk;
+  };
+  llvm::Function *preservedThunk = createThunk("kept_preserved_thunk");
+  llvm::Function *addressedThunk = createThunk("kept_addressed_thunk");
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  new llvm::GlobalVariable(module, ptrType, false,
+                           llvm::GlobalValue::ExternalLinkage, addressedThunk,
+                           "kept_thunk_address");
+  auto createCaller = [&](llvm::StringRef name, llvm::Function *thunk) {
+    llvm::Function *caller = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    storeRegister(builder, rdi, llvm::ConstantInt::get(rdi->getValueType(), 7),
+                  "RDI");
+    builder.CreateCall(thunk);
+    builder.CreateRetVoid();
+    return caller;
+  };
+  createCaller("kept_preserved_caller", preservedThunk);
+  createCaller("kept_addressed_caller", addressedThunk);
+  module.getOrInsertNamedMetadata("notdec.preserved.functions")
+      ->addOperand(llvm::MDNode::get(
+          context, llvm::MDString::get(context, "kept_preserved_thunk")));
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  bool ok = true;
+  ok &= expect(module.getFunction("kept_preserved_thunk") != nullptr,
+               "preserved pure external thunk was erased");
+  ok &= expect(module.getFunction("kept_addressed_thunk") != nullptr,
+               "address-taken pure external thunk was erased");
+  auto callerTargetsExternal = [&](llvm::StringRef callerName) {
+    llvm::Function *caller = module.getFunction(callerName);
+    if (caller == nullptr) {
+      return false;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call != nullptr && call->getCalledFunction() == external) {
+        return true;
+      }
+    }
+    return false;
+  };
+  ok &= expect(callerTargetsExternal("kept_preserved_caller"),
+               "preserved thunk caller was not forwarded to @kept_thunk_ext");
+  ok &= expect(callerTargetsExternal("kept_addressed_caller"),
+               "address-taken thunk caller was not forwarded to @kept_thunk_ext");
+  return ok && verifyOk(
+                    module,
+                    "module failed verifier after preserved thunk forward test");
+}
+
+// 非纯 wrapper（调用前写寄存器、多基本块、转发到内部非 thunk 函数）不得
+// 被转发，也不得删除。
+bool testNonPureWrapperNotForwarded() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-non-pure-wrapper", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "non_pure_ext", module);
+
+  llvm::Function *internalImpl = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "non_pure_internal_impl",
+      module);
+  llvm::BasicBlock *internalEntry =
+      llvm::BasicBlock::Create(context, "entry", internalImpl);
+  llvm::IRBuilder<> internalBuilder(internalEntry);
+  storeRegister(internalBuilder, rdi,
+                llvm::ConstantInt::get(rdi->getValueType(), 1), "RDI");
+  internalBuilder.CreateCall(external);
+  internalBuilder.CreateRetVoid();
+
+  llvm::Function *wrapperStore = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "non_pure_wrapper_store",
+      module);
+  llvm::BasicBlock *storeEntry =
+      llvm::BasicBlock::Create(context, "entry", wrapperStore);
+  llvm::IRBuilder<> storeBuilder(storeEntry);
+  storeRegister(storeBuilder, rdi,
+                llvm::ConstantInt::get(rdi->getValueType(), 2), "RDI");
+  storeBuilder.CreateCall(external);
+  storeBuilder.CreateRetVoid();
+
+  llvm::Function *wrapperMulti = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "non_pure_wrapper_multi",
+      module);
+  llvm::BasicBlock *multiEntry =
+      llvm::BasicBlock::Create(context, "entry", wrapperMulti);
+  llvm::BasicBlock *multiBody =
+      llvm::BasicBlock::Create(context, "body", wrapperMulti);
+  llvm::IRBuilder<> multiEntryBuilder(multiEntry);
+  multiEntryBuilder.CreateBr(multiBody);
+  llvm::IRBuilder<> multiBodyBuilder(multiBody);
+  multiBodyBuilder.CreateCall(external);
+  multiBodyBuilder.CreateRetVoid();
+
+  llvm::Function *wrapperInternal = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "non_pure_wrapper_internal",
+      module);
+  llvm::BasicBlock *wrapperInternalEntry =
+      llvm::BasicBlock::Create(context, "entry", wrapperInternal);
+  llvm::IRBuilder<> wrapperInternalBuilder(wrapperInternalEntry);
+  wrapperInternalBuilder.CreateCall(internalImpl);
+  wrapperInternalBuilder.CreateRetVoid();
+
+  auto createCaller = [&](llvm::StringRef name, llvm::Function *wrapper) {
+    llvm::Function *caller = llvm::Function::Create(
+        voidType, llvm::GlobalValue::InternalLinkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", caller);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCall(wrapper);
+    builder.CreateRetVoid();
+    return caller;
+  };
+  createCaller("non_pure_caller_store", wrapperStore);
+  createCaller("non_pure_caller_multi", wrapperMulti);
+  createCaller("non_pure_caller_internal", wrapperInternal);
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  bool ok = true;
+  ok &= expect(module.getFunction("non_pure_wrapper_store") != nullptr,
+               "register-writing wrapper was erased");
+  ok &= expect(module.getFunction("non_pure_wrapper_multi") != nullptr,
+               "multi-block wrapper was erased");
+  ok &= expect(module.getFunction("non_pure_wrapper_internal") != nullptr,
+               "internal-call wrapper was erased");
+  auto callerTargets = [&](llvm::StringRef callerName,
+                           llvm::StringRef calleeName) {
+    llvm::Function *caller = module.getFunction(callerName);
+    if (caller == nullptr) {
+      return false;
+    }
+    for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call != nullptr && call->getCalledFunction() != nullptr &&
+          call->getCalledFunction()->getName() == calleeName) {
+        return true;
+      }
+    }
+    return false;
+  };
+  ok &= expect(callerTargets("non_pure_caller_store", "non_pure_wrapper_store"),
+               "register-writing wrapper call was unexpectedly forwarded");
+  ok &= expect(callerTargets("non_pure_caller_multi", "non_pure_wrapper_multi"),
+               "multi-block wrapper call was unexpectedly forwarded");
+  ok &= expect(
+      callerTargets("non_pure_caller_internal", "non_pure_wrapper_internal"),
+      "internal-call wrapper call was unexpectedly forwarded");
+  return ok &&
+         verifyOk(module, "module failed verifier after non-pure wrapper test");
+}
+
+// 纯外部 thunk 指向已知 noreturn 外部函数：调用转发后，调用者调用点之后
+// 的代码必须截断成 unreachable。
+bool testPureExternalThunkToNoReturnTruncatesCaller() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-pure-external-thunk-noreturn", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "pure_thunk_noreturn_ext",
+      module);
+  llvm::Function *thunk = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "pure_noreturn_thunk",
+      module);
+  llvm::BasicBlock *thunkEntry =
+      llvm::BasicBlock::Create(context, "entry", thunk);
+  llvm::IRBuilder<> thunkBuilder(thunkEntry);
+  thunkBuilder.CreateCall(external);
+  thunkBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "pure_noreturn_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(thunk);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(rdi->getValueType(), 9),
+                "RDI");
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSAOptions options;
+  notdec::bin2llvm::NativeExternalPrototype prototype;
+  prototype.NoReturn = true;
+  options.ExternalPrototypes.emplace("pure_thunk_noreturn_ext", prototype);
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module, options);
+
+  caller = module.getFunction("pure_noreturn_caller");
+  bool ok = expect(caller != nullptr, "noreturn thunk caller is missing");
+  ok &= expect(module.getFunction("pure_noreturn_thunk") == nullptr,
+               "noreturn pure external thunk was not erased");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallInst *forwardedCall = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call != nullptr && call->getCalledFunction() == external) {
+      forwardedCall = call;
+    }
+  }
+  ok &= expect(
+      forwardedCall != nullptr,
+      "noreturn thunk call was not forwarded to @pure_thunk_noreturn_ext");
+  ok &= expect(
+      !caller->empty() &&
+          llvm::isa<llvm::UnreachableInst>(caller->back().back()),
+      "forwarded noreturn call did not truncate the caller to unreachable");
+  if (forwardedCall != nullptr) {
+    ok &= expect(
+        forwardedCall->getNextNode() != nullptr &&
+            llvm::isa<llvm::UnreachableInst>(forwardedCall->getNextNode()),
+        "caller code after the forwarded noreturn call was not removed");
+  }
+  return ok && verifyOk(
+                    module,
+                    "module failed verifier after noreturn thunk forward test");
+}
+
 } // namespace
 
 int main() {
@@ -752,5 +1096,9 @@ int main() {
   ok &= testIndirectInputLowBitsSurviveCallInClobberFilter();
   ok &= testIgnoredStackPointerKeepsPlainLoad();
   ok &= testCanonicalizeRegisterPointerSelectLoad();
+  ok &= testPureExternalThunkDirectCallsForwarded();
+  ok &= testPreservedOrAddressTakenExternalThunkKept();
+  ok &= testNonPureWrapperNotForwarded();
+  ok &= testPureExternalThunkToNoReturnTruncatesCaller();
   return ok ? 0 : 1;
 }
