@@ -1455,6 +1455,271 @@ bool testLocalX87St0CallOutAndExit() {
          verifyOk(module, "module failed verifier after x87 ST0 boundary test");
 }
 
+bool testConditionalNoReturnErrorAcrossCmovDiamondTruncates() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-error-cmov-diamond", context);
+  attachTestAbi(module);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *condition = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "error_cmov_condition");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "error_cmov_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *error = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "error", module);
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rsi->getType(), i32Type, 64, 32);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "error_cmov_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *cmovTrue =
+      llvm::BasicBlock::Create(context, "cmov_true", caller);
+  llvm::BasicBlock *callBlock =
+      llvm::BasicBlock::Create(context, "call_bb", caller);
+  llvm::BasicBlock *afterError =
+      llvm::BasicBlock::Create(context, "after_error", caller);
+
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 1), "RDI");
+  storeRegister(builder, rsi, llvm::ConstantInt::get(i64Type, 0), "RSI");
+  llvm::Value *cond =
+      builder.CreateLoad(llvm::Type::getInt1Ty(context), condition, "cond");
+  builder.CreateCondBr(cond, cmovTrue, callBlock);
+
+  builder.SetInsertPoint(cmovTrue);
+  builder.CreateCall(
+      partialWrite,
+      {rsi, llvm::ConstantInt::get(i32Type, 75),
+       llvm::ConstantInt::get(i64Type, 0)});
+  builder.CreateBr(callBlock);
+
+  builder.SetInsertPoint(callBlock);
+  storeRegister(builder, rax, llvm::ConstantInt::get(i64Type, 0), "RAX");
+  builder.CreateCall(error);
+  builder.CreateBr(afterError);
+
+  builder.SetInsertPoint(afterError);
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 7), sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  caller = module.getFunction("error_cmov_caller");
+  bool ok = expect(caller != nullptr, "error cmov caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallInst *call = findCallToName(*caller, "error");
+  ok &= expect(call != nullptr, "error call in cmov diamond disappeared");
+  ok &= expect(call != nullptr && call->getNextNode() != nullptr &&
+                   llvm::isa<llvm::UnreachableInst>(call->getNextNode()),
+               "error(status != 0) across cmov diamond was not truncated");
+  bool hasSinkStore = false;
+  for (const llvm::BasicBlock &block : *caller) {
+    for (const llvm::Instruction &inst : block) {
+      if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        hasSinkStore |= store->getPointerOperand() == sink;
+      }
+    }
+  }
+  ok &= expect(!hasSinkStore,
+               "code after error survived the cmov diamond truncation");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after error cmov diamond test");
+}
+
+// 两条前驱分别写 RDI=1 与 RDI=0：只要有一条路径可能为零，就不能把
+// error(status, ...) 当 noreturn 截断。
+bool testConditionalNoReturnErrorMixedPredecessorStatusKeepsCode() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-error-mixed-predecessors", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *condition = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr,
+      "error_mixed_condition");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "error_mixed_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *error = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "error", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "error_mixed_caller",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *statusOne =
+      llvm::BasicBlock::Create(context, "status_one", caller);
+  llvm::BasicBlock *statusZero =
+      llvm::BasicBlock::Create(context, "status_zero", caller);
+  llvm::BasicBlock *callBlock =
+      llvm::BasicBlock::Create(context, "call_bb", caller);
+  llvm::BasicBlock *afterError =
+      llvm::BasicBlock::Create(context, "after_error", caller);
+
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0), "RDI");
+  llvm::Value *cond =
+      builder.CreateLoad(llvm::Type::getInt1Ty(context), condition, "cond");
+  builder.CreateCondBr(cond, statusOne, statusZero);
+
+  builder.SetInsertPoint(statusOne);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 1), "RDI");
+  builder.CreateBr(callBlock);
+
+  builder.SetInsertPoint(statusZero);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 0), "RDI");
+  builder.CreateBr(callBlock);
+
+  builder.SetInsertPoint(callBlock);
+  builder.CreateCall(error);
+  builder.CreateBr(afterError);
+
+  builder.SetInsertPoint(afterError);
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 7), sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  caller = module.getFunction("error_mixed_caller");
+  bool ok = expect(caller != nullptr, "error mixed caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallInst *call = findCallToName(*caller, "error");
+  ok &= expect(call != nullptr, "error call with mixed status disappeared");
+  ok &= expect(call != nullptr && call->getNextNode() != nullptr &&
+                   !llvm::isa<llvm::UnreachableInst>(call->getNextNode()),
+               "error with a zero-status predecessor was incorrectly "
+               "truncated");
+  bool hasSinkStore = false;
+  bool hasReturn = false;
+  for (const llvm::BasicBlock &block : *caller) {
+    hasReturn |= llvm::isa<llvm::ReturnInst>(block.getTerminator());
+    for (const llvm::Instruction &inst : block) {
+      if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        hasSinkStore |= store->getPointerOperand() == sink;
+      }
+    }
+  }
+  ok &= expect(hasSinkStore,
+               "code after error was deleted despite a zero-status "
+               "predecessor");
+  ok &= expect(hasReturn,
+               "code after error with mixed predecessor status was lost");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after error mixed predecessors");
+}
+
+// 非零 status 在 entry 写好后，其中一条路径还经过普通 helper 调用：helper
+// 可能 clobber RDI，这条路径不可证明，不能截断。
+bool testConditionalNoReturnErrorHelperCallOnOneBranchKeepsCode() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-error-helper-branch", context);
+  attachTestAbi(module);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *condition = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr,
+      "error_helper_branch_condition");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr,
+      "error_helper_branch_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *helper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "status_helper", module);
+  llvm::Function *error = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "error", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "error_helper_branch_caller", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *helperBlock =
+      llvm::BasicBlock::Create(context, "helper_bb", caller);
+  llvm::BasicBlock *directBlock =
+      llvm::BasicBlock::Create(context, "direct_bb", caller);
+  llvm::BasicBlock *callBlock =
+      llvm::BasicBlock::Create(context, "call_bb", caller);
+  llvm::BasicBlock *afterError =
+      llvm::BasicBlock::Create(context, "after_error", caller);
+
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi, llvm::ConstantInt::get(i64Type, 1), "RDI");
+  llvm::Value *cond =
+      builder.CreateLoad(llvm::Type::getInt1Ty(context), condition, "cond");
+  builder.CreateCondBr(cond, helperBlock, directBlock);
+
+  builder.SetInsertPoint(helperBlock);
+  builder.CreateCall(helper);
+  builder.CreateBr(callBlock);
+
+  builder.SetInsertPoint(directBlock);
+  builder.CreateBr(callBlock);
+
+  builder.SetInsertPoint(callBlock);
+  builder.CreateCall(error);
+  builder.CreateBr(afterError);
+
+  builder.SetInsertPoint(afterError);
+  builder.CreateStore(llvm::ConstantInt::get(i64Type, 7), sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  caller = module.getFunction("error_helper_branch_caller");
+  bool ok = expect(caller != nullptr, "error helper branch caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallInst *call = findCallToName(*caller, "error");
+  ok &= expect(call != nullptr, "error call after helper branch disappeared");
+  ok &= expect(call != nullptr && call->getNextNode() != nullptr &&
+                   !llvm::isa<llvm::UnreachableInst>(call->getNextNode()),
+               "error with a helper-call predecessor was incorrectly "
+               "truncated");
+  bool hasSinkStore = false;
+  bool hasReturn = false;
+  for (const llvm::BasicBlock &block : *caller) {
+    hasReturn |= llvm::isa<llvm::ReturnInst>(block.getTerminator());
+    for (const llvm::Instruction &inst : block) {
+      if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        hasSinkStore |= store->getPointerOperand() == sink;
+      }
+    }
+  }
+  ok &= expect(hasSinkStore,
+               "code after error was deleted despite the helper-call "
+               "predecessor");
+  ok &= expect(hasReturn,
+               "code after error with a helper-call predecessor was lost");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after error helper branch test");
+}
+
 } // namespace
 
 int main() {
@@ -1477,5 +1742,8 @@ int main() {
   ok &= testConditionalNoReturnErrorDynamicStatusKeepsCode();
   ok &= testConditionalNoReturnErrorHelperCallBlocksTruncation();
   ok &= testLocalX87St0CallOutAndExit();
+  ok &= testConditionalNoReturnErrorAcrossCmovDiamondTruncates();
+  ok &= testConditionalNoReturnErrorMixedPredecessorStatusKeepsCode();
+  ok &= testConditionalNoReturnErrorHelperCallOnOneBranchKeepsCode();
   return ok ? 0 : 1;
 }

@@ -933,6 +933,7 @@ public:
       return Summary;
     }
     createReplacementFunctions();
+    collectInternalActiveCalleeGlobalReads();
     rewriteInternalCalls();
     rewriteIndirectCalls();
     rewriteBodies();
@@ -2661,37 +2662,89 @@ private:
     return !(regIt->second->EntryObserved & ~covered).isZero();
   }
 
-  bool functionReferencesGlobal(llvm::Function &function,
-                                llvm::GlobalVariable *global) {
-    if (global == nullptr) {
-      return false;
+  llvm::GlobalVariable *
+  registerGlobalReferencedBy(llvm::Value *value) const {
+    if (value == nullptr) {
+      return nullptr;
     }
-    for (llvm::Instruction &inst : llvm::instructions(function)) {
-      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-        std::optional<NativeRegisterBoundaryInfo> info =
-            parseNativeRegisterBoundary(*call);
-        if (info) {
-          // call_in / call_out / exit 只是边界另一侧的交接证据，不代表
-          // callee 在入口读调用者传来的 @REG；body rewrite 前它们可能尚未
-          // 擦除，不能算成真实引用。Entry 只有在 buildEntryValue 真会为
-          // 该寄存器落 registerRead 时才算。
-          if (info->Kind != NativeRegisterBoundaryKind::Entry ||
-              info->Global != global) {
+    auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+        value->stripPointerCasts());
+    if (global == nullptr || Units.count(global) == 0) {
+      return nullptr;
+    }
+    return global;
+  }
+
+  // rewriteInternalCalls() 按模块函数顺序处理调用点。改写 callee 自身的嵌套
+  // 调用时，rewriteCallOuts() 会往 callee 函数体插入临时调用后 clobber_read
+  // （普通 load @REG / notdec.partial_read(@REG, ...)）。这些读是改写过程
+  // 的产物，不是 callee 的入口读；若等到 caller 被处理时再扫 callee 函数体，
+  // 位于 callee 之后的 caller 会误保留 call_in 并物化出多余的寄存器写。
+  // 因此必须在任何调用点改写之前，一次性收集每个 active callee 的入口全局读。
+  void collectInternalActiveCalleeGlobalReads() {
+    InternalActiveCalleeEntryGlobals.clear();
+    for (const auto &[function, shape] : ActiveShapes) {
+      (void)shape;
+      if (function == nullptr || function->isDeclaration()) {
+        continue;
+      }
+      std::set<llvm::GlobalVariable *> globals;
+      for (llvm::Instruction &inst : llvm::instructions(*function)) {
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+          std::optional<NativeRegisterBoundaryInfo> info =
+              parseNativeRegisterBoundary(*call);
+          if (info) {
+            // call_in / call_out / exit 只是边界另一侧的交接证据，不代表
+            // callee 在入口读调用者传来的 @REG。Entry 只有在 buildEntryValue
+            // 真会为该寄存器落 registerRead 时才算。边界节点的操作数一律
+            // 不扫描。
+            if (info->Kind == NativeRegisterBoundaryKind::Entry &&
+                info->Global != nullptr &&
+                entryBoundaryNeedsRegisterRead(*function, info->Global)) {
+              globals.insert(info->Global);
+            }
             continue;
           }
-          if (entryBoundaryNeedsRegisterRead(function, global)) {
-            return true;
+          std::optional<NativeRegisterPartialWriteInfo> partial =
+              parseNativeRegisterPartialWrite(*call);
+          if (partial) {
+            // 写入目标 partial->Global 不算读，只看写入值。
+            if (llvm::GlobalVariable *global =
+                    registerGlobalReferencedBy(partial->Value)) {
+              globals.insert(global);
+            }
+            continue;
+          }
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          // 指针操作数是写入目标，不是读；只看写入值。
+          if (llvm::GlobalVariable *global =
+                  registerGlobalReferencedBy(store->getValueOperand())) {
+            globals.insert(global);
           }
           continue;
         }
-      }
-      for (llvm::Value *operand : inst.operand_values()) {
-        if (operand->stripPointerCasts() == global) {
-          return true;
+        for (llvm::Value *operand : inst.operand_values()) {
+          if (llvm::GlobalVariable *global =
+                  registerGlobalReferencedBy(operand)) {
+            globals.insert(global);
+          }
         }
       }
+      if (!globals.empty()) {
+        InternalActiveCalleeEntryGlobals[function] = std::move(globals);
+      }
     }
-    return false;
+  }
+
+  bool internalActiveCalleeReadsGlobalAtEntry(
+      llvm::Function &callee, llvm::GlobalVariable *global) const {
+    if (global == nullptr) {
+      return false;
+    }
+    auto it = InternalActiveCalleeEntryGlobals.find(&callee);
+    return it != InternalActiveCalleeEntryGlobals.end() &&
+           it->second.count(global) != 0;
   }
 
   // 内部函数栈形参的调用点精化：形状规则按 callee 入口 load 收集了候选
@@ -3010,10 +3063,11 @@ private:
         for (llvm::CallInst *node : callIns) {
           std::optional<NativeRegisterBoundaryInfo> info =
               parseNativeRegisterBoundary(*node);
-          // 只丢弃 callee 函数体完全不引用的寄存器证据：如果 callee 还会
-          // 以寄存器读的形式使用该全局，这条 call_in 仍是它的实参通道，
-          // 必须留给 rewriteBody 物化成调用前寄存器写。
-          if (info && functionReferencesGlobal(*callee, info->Global)) {
+          // 只丢弃 callee 函数体在改写前就完全不引用的寄存器证据：如果
+          // callee 本身会以寄存器读的形式使用该全局，这条 call_in 仍是它的
+          // 实参通道，必须留给 rewriteBody 物化成调用前寄存器写。
+          if (info &&
+              internalActiveCalleeReadsGlobalAtEntry(*callee, info->Global)) {
             continue;
           }
           node->eraseFromParent();
@@ -3900,6 +3954,11 @@ private:
   std::map<llvm::CallBase *, std::vector<llvm::CallInst *>> CallOutsByOwner;
   // 重建后的 Function 对象 → shape（旧对象在 Shapes 里；类型没变的函数直接复用）。
   std::map<llvm::Function *, const SignatureShape *> ActiveShapes;
+  // rewriteInternalCalls() 改写前收集的每个 active callee 的入口寄存器全局读。
+  // 用于让调用点判定与模块函数顺序无关，避免把改写嵌套调用时插入的临时
+  // clobber_read 误当成 callee 的入口读。
+  std::map<llvm::Function *, std::set<llvm::GlobalVariable *>>
+      InternalActiveCalleeEntryGlobals;
   std::map<llvm::Function *, llvm::Function *> NewFunctions;
   NativeRegisterInterfaceRewriteSummary Summary;
 };

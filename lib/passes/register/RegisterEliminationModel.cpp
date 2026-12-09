@@ -2,6 +2,10 @@
 
 #include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/CFG.h"
+
 namespace notdec::bin2llvm {
 
 const CallArgStoreBinding *
@@ -265,19 +269,22 @@ bool constantLow32IsNonZero(const llvm::ConstantInt &constant) {
   return constant.getValue().zextOrTrunc(32).getZExtValue() != 0;
 }
 
-// 在 call 所在基本块内反向找 status 写入。只看能证明"低 32 位一定非零"的
-// 常量写；任何普通调用（clobber 参数寄存器）、动态值、部分重叠写或扫描到
-// 块首都保守返回 false，不跨块猜测。
-bool hasProvablyNonZeroFirstIntArg(const llvm::CallInst &call) {
-  const llvm::Module *module = call.getModule();
-  if (module == nullptr || !abiPassesFirstIntegerInRdi(*module)) {
-    return false;
-  }
-  for (const llvm::Instruction *cursor = call.getPrevNode(); cursor != nullptr;
+// 在基本块内反向找 status 写入。只看能证明"低 32 位一定非零"的常量写；任何
+// 普通调用（clobber 参数寄存器）、动态值、部分重叠写返回 NotProven，扫到块首
+// 仍未见到写入返回 Transparent，由调用方继续检查前驱块。
+enum class FirstIntArgNonZeroState {
+  ProvenNonZero,
+  NotProven,
+  Transparent,
+};
+
+FirstIntArgNonZeroState
+scanBlockForNonZeroFirstIntArg(const llvm::Instruction *startInst) {
+  for (const llvm::Instruction *cursor = startInst; cursor != nullptr;
        cursor = cursor->getPrevNode()) {
     if (const auto *other = llvm::dyn_cast<llvm::CallBase>(cursor)) {
       if (isAnalyzableCall(*other)) {
-        return false;
+        return FirstIntArgNonZeroState::NotProven;
       }
       std::optional<NativeRegisterPartialWriteInfo> partial =
           parseNativeRegisterPartialWrite(*other);
@@ -291,13 +298,15 @@ bool hasProvablyNonZeroFirstIntArg(const llvm::CallInst &call) {
       }
       if (partial->BitOffset != 0 || partial->WriteWidth != 32) {
         // 与 [0, 32) 重叠但不是完整写 EDI：低 32 位仍有未知部分。
-        return false;
+        return FirstIntArgNonZeroState::NotProven;
       }
       const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(partial->Value);
       if (constant == nullptr) {
-        return false;
+        return FirstIntArgNonZeroState::NotProven;
       }
-      return constantLow32IsNonZero(*constant);
+      return constantLow32IsNonZero(*constant)
+                 ? FirstIntArgNonZeroState::ProvenNonZero
+                 : FirstIntArgNonZeroState::NotProven;
     }
     const auto *store = llvm::dyn_cast<llvm::StoreInst>(cursor);
     if (store == nullptr) {
@@ -311,11 +320,74 @@ bool hasProvablyNonZeroFirstIntArg(const llvm::CallInst &call) {
     const auto *constant =
         llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
     if (constant == nullptr) {
+      return FirstIntArgNonZeroState::NotProven;
+    }
+    return constantLow32IsNonZero(*constant)
+               ? FirstIntArgNonZeroState::ProvenNonZero
+               : FirstIntArgNonZeroState::NotProven;
+  }
+  return FirstIntArgNonZeroState::Transparent;
+}
+
+// 条件 noreturn 的 status 可能由前驱块写入（cmov 被拆成小菱形）：
+// 单块扫描是 Transparent 时沿 CFG 反向做"所有路径都能证明非零"的检查。
+// - 任一前驱块内 NotProven => 整条调用点不可证明；
+// - 任一前驱块 ProvenNonZero => 该路径安全，但仍需所有可达前驱都安全；
+// - 前驱块 Transparent 且没有前驱（函数入口）=> 无法证明。
+// 未预先标记 callBlock：若前驱绕回 callBlock，会从 terminator 扫到 call
+// 自身并判为 NotProven，避免把循环回边误当成安全路径。
+bool hasProvablyNonZeroFirstIntArg(const llvm::CallInst &call) {
+  const llvm::Module *module = call.getModule();
+  if (module == nullptr || !abiPassesFirstIntegerInRdi(*module)) {
+    return false;
+  }
+  FirstIntArgNonZeroState local =
+      scanBlockForNonZeroFirstIntArg(call.getPrevNode());
+  if (local == FirstIntArgNonZeroState::ProvenNonZero) {
+    return true;
+  }
+  if (local == FirstIntArgNonZeroState::NotProven) {
+    return false;
+  }
+  const llvm::BasicBlock *callBlock = call.getParent();
+  if (callBlock == nullptr || llvm::pred_empty(callBlock)) {
+    return false;
+  }
+
+  constexpr unsigned MaxVisitedBlocks = 32;
+  llvm::SmallVector<const llvm::BasicBlock *, 16> worklist;
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> visitedFullBlocks;
+  bool sawProven = false;
+  for (const llvm::BasicBlock *pred : llvm::predecessors(callBlock)) {
+    worklist.push_back(pred);
+  }
+  while (!worklist.empty()) {
+    const llvm::BasicBlock *block = worklist.pop_back_val();
+    if (!visitedFullBlocks.insert(block).second) {
+      continue;
+    }
+    if (visitedFullBlocks.size() > MaxVisitedBlocks) {
       return false;
     }
-    return constantLow32IsNonZero(*constant);
+    switch (scanBlockForNonZeroFirstIntArg(block->getTerminator())) {
+    case FirstIntArgNonZeroState::ProvenNonZero:
+      sawProven = true;
+      continue;
+    case FirstIntArgNonZeroState::NotProven:
+      return false;
+    case FirstIntArgNonZeroState::Transparent:
+      if (llvm::pred_empty(block)) {
+        return false;
+      }
+      for (const llvm::BasicBlock *pred : llvm::predecessors(block)) {
+        if (visitedFullBlocks.count(pred) == 0) {
+          worklist.push_back(pred);
+        }
+      }
+      continue;
+    }
   }
-  return false;
+  return sawProven;
 }
 
 } // namespace
