@@ -260,7 +260,13 @@ FunctionFlow Analyzer::solveFunction(llvm::Function &function) {
         joinState(exits, exitStateWithSavedRegisters(flow.Out[&block]));
       }
       const State &out = flow.Out[&block];
-      if (out.EndsInNoReturn) {
+      // 被 error(const_nonzero)、callsite noreturn hint 或 ud2 截断成
+      // unreachable 的可达块同样是 noreturn 出口：它后面的代码不会再执行，
+      // 必须收集该出口的 MayUseEntry 并把 NoReturn 传播给调用者，否则这类
+      // 内部函数会丢掉全部形参与 NoReturn 属性。
+      if (out.EndsInNoReturn ||
+          (out.Reachable &&
+           llvm::isa<llvm::UnreachableInst>(block.getTerminator()))) {
         sawNoReturnExit = true;
         joinMayUseEntryOnly(noReturnReads, out);
       }

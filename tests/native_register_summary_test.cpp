@@ -1923,6 +1923,60 @@ bool testEscapedStackSlotReturnedInRaxIsNotStackAdjustment() {
                 "RAX return from a non-stack-top slot lost the RSI entry read");
 }
 
+// badfieldspec 形态：单基本块读取 RDI/RSI，调用普通外部声明 @error()（没有
+// 全局 NoReturn 属性）后被截断成 unreachable。这个可达的 unreachable 出口
+// 必须像显式 noreturn 调用一样收集 MayUseEntry 并传播 NoReturn，否则该内部
+// 函数的形参和 NoReturn 会全部丢失。
+bool testReachableUnreachableExitKeepsEntryReadsAndNoReturn() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-reachable-unreachable-exit", context);
+  attachExternalEvidenceAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "error", module);
+  llvm::Function *badfieldspec = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "badfieldspec_like",
+      module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", badfieldspec);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *rdiValue = loadRegister(builder, rdi, "RDI", "rdi.entry");
+  llvm::Value *rsiValue = loadRegister(builder, rsi, "RSI", "rsi.entry");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "badfieldspec_sink");
+  builder.CreateStore(rdiValue, sink);
+  builder.CreateStore(rsiValue, sink);
+  builder.CreateCall(voidType, external);
+  builder.CreateUnreachable();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "calls_badfieldspec_like", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> callerBuilder(callerEntry);
+  callerBuilder.CreateCall(voidType, badfieldspec);
+  callerBuilder.CreateRetVoid();
+
+  auto summary = notdec::bin2llvm::runNativeRegisterSummary(module);
+  const auto *fn = functionSummary(summary, "badfieldspec_like");
+  const auto *rdiSummary =
+      fn == nullptr ? nullptr : registerSummary(*fn, rdi->getName().str());
+  const auto *rsiSummary =
+      fn == nullptr ? nullptr : registerSummary(*fn, rsi->getName().str());
+  return expect(fn != nullptr, "missing badfieldspec_like summary") &&
+         expect(fn != nullptr && fn->NoReturn,
+                "reachable unreachable exit did not propagate NoReturn") &&
+         expect(rdiSummary != nullptr && rdiSummary->MayUseEntry,
+                "reachable unreachable exit lost entry RDI") &&
+         expect(rsiSummary != nullptr && rsiSummary->MayUseEntry,
+                "reachable unreachable exit lost entry RSI");
+}
+
 int main() {
   bool ok = true;
   ok &= testKilledReadDoesNotBecomeInput();
@@ -1959,5 +2013,6 @@ int main() {
   ok &= testMutualRecursionStillFindsRealWrite();
   ok &= testMutualRecursionSpillNotTreatedAsStackPadding();
   ok &= testEscapedStackSlotReturnedInRaxIsNotStackAdjustment();
+  ok &= testReachableUnreachableExitKeepsEntryReadsAndNoReturn();
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
