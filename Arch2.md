@@ -196,8 +196,19 @@ NativeLocalRegisterSSA          (stage: local-register-ssa)
 
 ### 7.2 当前完整流程
 
+Phase 0（前端；`NativeLoaderLinker` / `NativeLinkedImage` + `NativeAddressResolver`，实际由
+`NativeLinkedImage::build` 构建映像、`buildNativeAddressResolver` 投影分辨表）：
+在 ELF 解析之后、发现与 lifting 之前，先模拟装载与动态重定位，产出唯一的加载/链接映像
+（PT_LOAD 字节含 `.bss` 补零、sections、`PT_GNU_RELRO` 范围、重定位槽、PLT/GOT 入口与
+启动钩子），再投影为 `NativeAddressResolver` 地址分辨表（内部/外部函数、PLT 桩、PC thunk、
+GOT 与重定位内部函数槽；空范围函数跳过，落入 RELRO 的重定位槽标记 `IsRelroImmutable`）。
+后续 p-code lowering 与 `function-pointer-promotion` 只消费这份分辨表及
+`!notdec.relocation.function_pointer` 元数据（4-operand 含 RELRO 标记），不再各自重复拼表。
+
 ```text
 ELF 机器码
+  -> Phase 0: NativeLoaderLinker / NativeLinkedImage + NativeAddressResolver
+      PT_LOAD/sections/PT_GNU_RELRO/重定位槽/PLT-GOT -> 地址分辨表（RELRO 槽标 IsRelroImmutable）
   -> Sleigh p-code -> PcodeToLLVM
       部分读写展开为 partial_read / partial_write
       x87 ST0/ST1 窗口展开；同块内重复寄存器读 CSE

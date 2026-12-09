@@ -125,20 +125,18 @@ std::string unsupportedNativeElfArchitectureMessage(
 }
 
 NativeProgramState::NativeProgramState(const LIEF::ELF::Binary &binary)
-    : Binary(binary), PointerSize(binary.ptr_size()) {
-  for (const LIEF::ELF::Segment &segment : binary.segments()) {
-    if (segment.type() != LIEF::ELF::Segment::TYPE::LOAD) {
-      continue;
-    }
+    : Binary(binary), PointerSize(binary.ptr_size()),
+      LinkedImage(NativeLinkedImage::build(binary)) {
+  for (const NativeLinkedMemoryRange &segment :
+       LinkedImage.memoryRanges()) {
 
     NativeMemoryRange range;
-    range.Start = segment.virtual_address();
-    range.Size = segment.virtual_size();
-    range.Readable = segment.has(LIEF::ELF::Segment::FLAGS::R);
-    range.Writable = segment.has(LIEF::ELF::Segment::FLAGS::W);
-    range.Executable = segment.has(LIEF::ELF::Segment::FLAGS::X);
-    auto content = segment.content();
-    range.Bytes.assign(content.begin(), content.end());
+    range.Start = segment.Start;
+    range.Size = segment.Size;
+    range.Readable = segment.Readable;
+    range.Writable = segment.Writable;
+    range.Executable = segment.Executable;
+    range.Bytes = segment.Bytes;
     MemoryRanges.push_back(std::move(range));
   }
 
@@ -147,16 +145,16 @@ NativeProgramState::NativeProgramState(const LIEF::ELF::Binary &binary)
               return lhs.Start < rhs.Start;
             });
 
-  for (const LIEF::ELF::Section &section : binary.sections()) {
-    if (section.virtual_address() == 0 || section.size() == 0) {
+  for (const NativeLinkedSection &section : LinkedImage.sections()) {
+    if (section.Address == 0 || section.Size == 0) {
       continue;
     }
 
     NativeSectionInfo info;
-    info.Name = section.name();
-    info.Address = section.virtual_address();
-    info.Size = section.size();
-    info.Executable = section.has(LIEF::ELF::Section::FLAGS::EXECINSTR);
+    info.Name = section.Name;
+    info.Address = section.Address;
+    info.Size = section.Size;
+    info.Executable = section.Executable;
     Sections.push_back(std::move(info));
   }
 }
@@ -410,37 +408,16 @@ bool NativeProgramState::demoteFunctionSeedToRangeHint(uint64_t address) {
 }
 
 bool isNativeRuntimeFunctionName(const std::string &name) {
-  static const std::set<std::string> names = {
-      "_start",
-      "_init",
-      "_fini",
-      "_DT_INIT",
-      "_DT_FINI",
-      "_INIT_0",
-      "_FINI_0",
-      "deregister_tm_clones",
-      "register_tm_clones",
-      "__do_global_dtors_aux",
-      "frame_dummy",
-      "_dl_relocate_static_pie",
-  };
-  return names.find(name) != names.end();
+  return NativeLinkedImage::isRuntimeGlueName(name);
 }
 
 bool isNativeRuntimeSectionName(const std::string &name) {
-  return name == ".plt" || name == ".plt.got" || name == ".plt.sec" ||
-         name == ".init" || name == ".fini";
+  return NativeLinkedImage::isRuntimeGlueSectionName(name);
 }
 
 bool isNativeRuntimeAddress(const NativeProgramState &state,
                             uint64_t address) {
-  for (const NativeSectionInfo &section : state.sections()) {
-    if (isNativeRuntimeSectionName(section.Name) &&
-        containsAddress(section.Address, section.Size, address)) {
-      return true;
-    }
-  }
-  return isX86GlibcStartPattern(state, address);
+  return state.linkedImage().isRuntimeGlueAddress(address);
 }
 
 bool isNativeRuntimeSeed(const NativeProgramState &state,
@@ -469,6 +446,190 @@ bool isNativeRuntimeFunction(const NativeProgramState &state,
   auto seed = state.functionSeeds().find(function.Entry);
   return seed != state.functionSeeds().end() &&
          isNativeRuntimeSeed(state, seed->second);
+}
+
+namespace {
+
+// LLVM symbol naming rules shared with tools/notdec-native-llvm.cpp:
+// keep [A-Za-z0-9_.], map anything else to '_', prefix a leading digit.
+std::string sanitizeNativeLlvmName(const std::string &name) {
+  std::string result;
+  result.reserve(name.size());
+  for (char ch : name) {
+    bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '_' || ch == '.';
+    result.push_back(ok ? ch : '_');
+  }
+  if (!result.empty() && result.front() >= '0' && result.front() <= '9') {
+    result.insert(result.begin(), '_');
+  }
+  return result;
+}
+
+std::string uniqueNativeLlvmName(const std::string &baseName,
+                                 std::set<std::string> &usedNames) {
+  std::string name = baseName.empty() ? "notdec_native_function" : baseName;
+  std::string unique = name;
+  unsigned index = 1;
+  while (!usedNames.insert(unique).second) {
+    unique = name + "_" + std::to_string(index++);
+  }
+  return unique;
+}
+
+std::string nativeEntryLlvmName(uint64_t entry) {
+  std::ostringstream stream;
+  stream << "notdec_native_" << std::hex << entry;
+  return stream.str();
+}
+
+} // namespace
+
+NativeAddressResolver
+buildNativeAddressResolver(const NativeProgramState &state,
+                           bool skipRuntimeFunctions) {
+  NativeAddressResolver resolver;
+  const NativeLinkedImage &image = state.linkedImage();
+  resolver.setBinaryKind(image.binaryKind());
+  resolver.setHasTextRelocations(image.hasTextRelocations());
+  resolver.setPointerByteSize(image.pointerSize());
+
+  std::set<std::string> usedNames;
+  auto uniqueName = [&usedNames](const std::string &baseName) {
+    return uniqueNativeLlvmName(baseName, usedNames);
+  };
+
+  // Internal functions and PC thunks. PLT stub addresses are external
+  // targets (registered below), never internal bodies.
+  for (const auto &[entry, function] : state.functions()) {
+    if (function.RangeEnd <= function.Entry) {
+      continue;
+    }
+    if (function.IsPcThunk) {
+      resolver.addPcThunk(entry, function.PcThunkRegister);
+      continue;
+    }
+    if (image.pltEntryAtStub(entry) != nullptr) {
+      continue;
+    }
+    bool runtime = isNativeRuntimeFunction(state, function);
+    if (skipRuntimeFunctions && runtime) {
+      resolver.markRuntimeGlueAddress(entry);
+      continue;
+    }
+    std::string name =
+        !function.Name.empty()
+            ? uniqueName(sanitizeNativeLlvmName(function.Name))
+            : uniqueName(nativeEntryLlvmName(entry));
+    resolver.addInternalFunction(entry, std::move(name), runtime);
+  }
+
+  // One LLVM name per external symbol, shared by its PLT stub, GOT
+  // slots and data slots.
+  std::map<std::string, std::string> externalNamesBySymbol;
+  auto externalNameFor = [&](const std::string &symbolName) -> std::string {
+    auto it = externalNamesBySymbol.find(symbolName);
+    if (it != externalNamesBySymbol.end()) {
+      return it->second;
+    }
+    std::string base = sanitizeNativeLlvmName(symbolName);
+    if (base.empty()) {
+      base = "notdec_external_function";
+    }
+    std::string name = uniqueName(base);
+    externalNamesBySymbol.emplace(symbolName, name);
+    return name;
+  };
+
+  for (const NativeLinkedPltEntry &entry : image.pltEntries()) {
+    if (entry.SymbolName.empty()) {
+      continue;
+    }
+    std::string name = externalNameFor(entry.SymbolName);
+    resolver.addExternalPltStub(entry.StubAddress, name);
+    if (entry.GotAddress != 0) {
+      resolver.addIndirectExternalFunctionSlot(entry.GotAddress, name);
+    }
+  }
+
+  if (image.plt0GotSlot()) {
+    resolver.addIndirectExternalFunctionSlot(
+        *image.plt0GotSlot(), externalNameFor("notdec_plt0_resolver"));
+  }
+
+  for (const NativeRelocatedSlot &slot : image.relocations()) {
+    const uint64_t slotAddress = slot.SlotAddress;
+    if (slot.Kind == NativeRelocationKind::GlobDat &&
+        slot.Status == "external" && !slot.SymbolName.empty()) {
+      if (slot.SymbolIsObject && !slot.SymbolIsFunction) {
+        resolver.addGotExternalDataSlot(slotAddress,
+                                        externalNameFor(slot.SymbolName));
+      } else {
+        resolver.addIndirectExternalFunctionSlot(
+            slotAddress, externalNameFor(slot.SymbolName));
+      }
+    } else if (slot.Kind == NativeRelocationKind::Absolute &&
+               slot.Status == "external" && slot.SymbolIsFunction &&
+               !slot.SymbolName.empty()) {
+      resolver.addIndirectExternalFunctionSlot(
+          slotAddress, externalNameFor(slot.SymbolName));
+    } else if (slot.Kind == NativeRelocationKind::Copy &&
+               !slot.SymbolName.empty()) {
+      resolver.addCopyExternalDataSlot(slotAddress,
+                                       externalNameFor(slot.SymbolName));
+    } else if ((slot.Kind == NativeRelocationKind::Relative ||
+                slot.Kind == NativeRelocationKind::GlobDat ||
+                slot.Kind == NativeRelocationKind::Absolute) &&
+               slot.Status == "applied" && slot.ComputedValue) {
+      auto target = resolver.internalFunctions().find(*slot.ComputedValue);
+      if (target != resolver.internalFunctions().end() &&
+          !target->second.IsRuntimeGlue) {
+        resolver.addRelocatedInternalFunctionSlot(slotAddress,
+                                                  target->second.Name,
+                                                  slot.IsRelroImmutable);
+      }
+    }
+  }
+
+  // Startup hooks and known .init/.fini addresses are runtime glue.
+  // PLT stub addresses are LinkTrampoline, never glue.
+  auto markGlue = [&resolver, &image](uint64_t address) {
+    if (address != 0 && image.pltEntryAtStub(address) == nullptr) {
+      resolver.markRuntimeGlueAddress(address);
+    }
+  };
+  const NativeStartupHooks &hooks = image.startupHooks();
+  markGlue(hooks.EntryPoint);
+  markGlue(hooks.DtInit);
+  markGlue(hooks.DtFini);
+  for (uint64_t address : hooks.PreInitArray) {
+    markGlue(address);
+  }
+  for (uint64_t address : hooks.InitArray) {
+    markGlue(address);
+  }
+  for (uint64_t address : hooks.FiniArray) {
+    markGlue(address);
+  }
+  for (const NativeLinkedSection &section : image.sections()) {
+    if (section.Name != ".init" && section.Name != ".fini") {
+      continue;
+    }
+    for (const auto &[entry, function] : state.functions()) {
+      (void)function;
+      if (containsAddress(section.Address, section.Size, entry)) {
+        markGlue(entry);
+      }
+    }
+    for (const NativeLinkedEntity &entity : image.entities()) {
+      if (entity.Address && entity.Role == NativeEntityRole::RuntimeGlue &&
+          containsAddress(section.Address, section.Size, *entity.Address)) {
+        markGlue(*entity.Address);
+      }
+    }
+  }
+
+  return resolver;
 }
 
 bool NativeProgramState::addBasicBlock(uint64_t functionEntry,

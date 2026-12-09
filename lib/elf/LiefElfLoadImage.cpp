@@ -1,5 +1,7 @@
 #include "notdec-bin2llvm/elf/LiefElfLoadImage.h"
 
+#include "notdec-bin2llvm/link/NativeLinkedImage.h"
+
 #include <LIEF/ELF/Binary.hpp>
 #include <LIEF/ELF/Segment.hpp>
 
@@ -23,6 +25,31 @@ LiefElfLoadImage::LiefElfLoadImage(const LIEF::ELF::Binary &binary,
     bytes.VirtualSize = segment.virtual_size();
     auto content = segment.content();
     bytes.Bytes.assign(content.begin(), content.end());
+    Segments.push_back(std::move(bytes));
+  }
+
+  std::sort(Segments.begin(), Segments.end(),
+            [](const SegmentBytes &lhs, const SegmentBytes &rhs) {
+              return lhs.VirtualAddress < rhs.VirtualAddress;
+            });
+
+  if (Segments.empty()) {
+    errorStream << "ELF has no executable PT_LOAD segment\n";
+  }
+}
+
+LiefElfLoadImage::LiefElfLoadImage(const NativeLinkedImage &image,
+                                   std::ostream &errorStream)
+    : ghidra::LoadImage("notdec-lief-elf") {
+  for (const NativeLinkedMemoryRange &range : image.memoryRanges()) {
+    if (!range.Executable) {
+      continue;
+    }
+
+    SegmentBytes bytes;
+    bytes.VirtualAddress = range.Start;
+    bytes.VirtualSize = range.Size;
+    bytes.Bytes = range.Bytes;
     Segments.push_back(std::move(bytes));
   }
 

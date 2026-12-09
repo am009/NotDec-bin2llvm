@@ -47,7 +47,8 @@ void attachNativeFunctionPointerMetadata(
     named->addOperand(llvm::MDNode::get(
         context, {uint64Metadata(context, slot.Address),
                   uint64Metadata(context, slot.Width),
-                  llvm::MDString::get(context, slot.FunctionName)}));
+                  llvm::MDString::get(context, slot.FunctionName),
+                  uint64Metadata(context, slot.IsRelroImmutable ? 1 : 0)}));
   }
 }
 
@@ -60,7 +61,10 @@ readNativeFunctionPointerMetadata(llvm::Module &module) {
     return slots;
   }
   for (const llvm::MDNode *node : named->operands()) {
-    if (node == nullptr || node->getNumOperands() != 3) {
+    // 4-operand nodes carry the RELRO flag; legacy 3-operand nodes (older
+    // snapshots) default to mutable (IsRelroImmutable == false).
+    if (node == nullptr ||
+        (node->getNumOperands() != 3 && node->getNumOperands() != 4)) {
       continue;
     }
     auto address = metadataConstantUint64(node->getOperand(0));
@@ -69,10 +73,19 @@ readNativeFunctionPointerMetadata(llvm::Module &module) {
     if (!address || !width || name == nullptr) {
       continue;
     }
+    bool isRelroImmutable = false;
+    if (node->getNumOperands() == 4) {
+      auto relroFlag = metadataConstantUint64(node->getOperand(3));
+      if (!relroFlag) {
+        continue;
+      }
+      isRelroImmutable = *relroFlag != 0;
+    }
     NativeFunctionPointerSlotInfo info;
     info.Address = *address;
     info.Width = *width;
     info.Target = module.getFunction(name->getString());
+    info.IsRelroImmutable = isRelroImmutable;
     slots.push_back(info);
   }
   return slots;

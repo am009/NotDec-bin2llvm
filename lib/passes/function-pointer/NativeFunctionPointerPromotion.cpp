@@ -172,6 +172,7 @@ struct SlotState {
   std::set<llvm::Function *> Targets;
   bool UnknownWrite = false;
   bool Escaped = false;
+  bool IsRelroImmutable = false;
 };
 
 // Collects the metadata slots, the visible writes to each slot, and whether a
@@ -185,6 +186,7 @@ public:
          readNativeFunctionPointerMetadata(module)) {
       SlotState state;
       state.Target = slot.Target;
+      state.IsRelroImmutable = slot.IsRelroImmutable;
       if (slot.Target != nullptr) {
         state.Targets.insert(slot.Target);
       }
@@ -377,8 +379,13 @@ NativeFunctionPointerPromotionSummary runNativeFunctionPointerPromotion(
       continue;
     }
     const SlotState *state = analysis.stateFor(*address);
-    if (state == nullptr || state->UnknownWrite || state->Escaped ||
-        state->Targets.size() != 1) {
+    // A RELRO slot is frozen read-only by the loader after relocation, so
+    // an escaped address cannot be used to rewrite it: with no unknown
+    // write and a single known target it still promotes directly. A
+    // mutable escaped slot keeps the conservative rejection.
+    if (state == nullptr || state->UnknownWrite ||
+        state->Targets.size() != 1 ||
+        (state->Escaped && !state->IsRelroImmutable)) {
       continue;
     }
     llvm::Function *target = *state->Targets.begin();
@@ -397,6 +404,9 @@ NativeFunctionPointerPromotionSummary runNativeFunctionPointerPromotion(
     }
     if (state->UnknownWrite) {
       ++summary.SlotsWithUnknownWrites;
+    } else if (state->IsRelroImmutable && !state->UnknownWrite &&
+               state->Targets.size() == 1) {
+      ++summary.SlotsWithKnownSingleTarget;
     } else if (state->Escaped) {
       ++summary.SlotsWithEscapedAddress;
     } else if (state->Targets.size() > 1) {

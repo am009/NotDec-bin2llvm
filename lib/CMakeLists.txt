@@ -14,6 +14,7 @@ add_library(notdec-bin2llvm-core STATIC
   core/PcodeLowererOps.cpp
   core/RegisterStorage.cpp
   elf/NativeRelocationMetadata.cpp
+  link/NativeAddressResolver.cpp
   intrinsics/NativeRegisterBoundary.cpp
   intrinsics/NativeRegisterPartialRead.cpp
   intrinsics/NativeRegisterPartialWrite.cpp
@@ -97,6 +98,7 @@ if (NOTDEC_BIN2LLVM_ENABLE_LIEF AND NOTDEC_BIN2LLVM_ENABLE_SLEIGH)
     discovery/NativeX86Facts.cpp
     discovery/NativeReport.cpp
     elf/LiefElfLoadImage.cpp
+    link/NativeLinkedImage.cpp
   )
 
   target_include_directories(notdec-bin2llvm-native

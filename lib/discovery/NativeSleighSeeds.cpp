@@ -15,7 +15,7 @@ public:
       return;
     }
 
-    LiefElfLoadImage loadImage(state.binary(), NullErrors);
+    LiefElfLoadImage loadImage(state.linkedImage(), NullErrors);
     if (!loadImage.hasExecutableBytes()) {
       state.addNote("sleigh instruction decode skipped: no executable bytes");
       return;

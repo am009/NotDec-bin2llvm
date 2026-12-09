@@ -697,7 +697,7 @@ bool testExternalTailBranchWithoutLocalBlock() {
 
   notdec::bin2llvm::PcodeLoweringConfig config;
   config.EntryFunctionName = "external_tail_branch";
-  config.ExternalCallTargets.emplace(0x5450, "free");
+  config.AddressResolver.addExternalPltStub(0x5450, "free");
 
   std::string errorMessage;
   std::unique_ptr<llvm::Module> module =
@@ -737,7 +737,7 @@ bool testInternalTailBranchWithoutLocalBlock() {
 
   notdec::bin2llvm::PcodeLoweringConfig config;
   config.EntryFunctionName = "internal_tail_branch";
-  config.DirectCallTargets.emplace(0x2000, "notdec_native_2000");
+  config.AddressResolver.addInternalFunction(0x2000, "notdec_native_2000");
   config.BlockRanges.emplace(0x1000, 0x1001);
 
   std::string errorMessage;
@@ -780,7 +780,7 @@ bool testInternalConditionalTailBranchWithoutLocalBlock() {
   notdec::bin2llvm::PcodeLoweringConfig config;
   config.EntryFunctionName = "internal_conditional_tail_branch";
   config.EntryAddress = 0x1000;
-  config.DirectCallTargets.emplace(0x2000, "notdec_native_2000");
+  config.AddressResolver.addInternalFunction(0x2000, "notdec_native_2000");
   config.BlockRanges.emplace(0x1000, 0x1001);
   config.BlockRanges.emplace(0x3000, 0x3001);
   config.BlockSuccessors.emplace(0x1000, std::vector<uint64_t>{0x3000});
@@ -1726,7 +1726,7 @@ bool testX64CallSuppressesReturnAddressStackEffect() {
 
   notdec::bin2llvm::PcodeLoweringConfig config;
   config.EntryFunctionName = "x64_call_suppresses_return_address_stack";
-  config.DirectCallTargets.emplace(0x2000, "callee");
+  config.AddressResolver.addInternalFunction(0x2000, "callee");
 
   std::string errorMessage;
   std::unique_ptr<llvm::Module> module =
@@ -1797,7 +1797,7 @@ bool testNonX64DoesNotSuppressCallStackEffect() {
 
   notdec::bin2llvm::PcodeLoweringConfig config;
   config.EntryFunctionName = "non_x64_keeps_call_stack_effect";
-  config.DirectCallTargets.emplace(0x2000, "callee");
+  config.AddressResolver.addInternalFunction(0x2000, "callee");
 
   std::string errorMessage;
   std::unique_ptr<llvm::Module> module =
@@ -1859,7 +1859,7 @@ bool testX86PcThunkCallFoldsToConstantBase() {
 
   notdec::bin2llvm::PcodeLoweringConfig config;
   config.EntryFunctionName = "x86_pc_thunk_folds_to_constant";
-  config.ThunkCallTargets.emplace(0x1740, "EBX");
+  config.AddressResolver.addPcThunk(0x1740, "EBX");
 
   std::string errorMessage;
   std::unique_ptr<llvm::Module> module =
@@ -1915,8 +1915,8 @@ bool testFunctionAddressConstantBecomesFunctionReference() {
   notdec::bin2llvm::PcodeLoweringConfig config;
   config.EntryFunctionName = "code_address_store";
   config.EntryAddress = 0x1000;
-  config.DirectCallTargets.emplace(0x2000, "known_code_address_callee");
-  config.CodeAddressTargets.emplace(0x2000, "known_code_address_callee");
+  config.AddressResolver.addInternalFunction(0x2000,
+                                             "known_code_address_callee");
 
   std::string errorMessage;
   std::unique_ptr<llvm::Module> module =
@@ -1958,6 +1958,290 @@ bool testFunctionAddressConstantBecomesFunctionReference() {
                 "module failed verifier after code address materialization");
 }
 
+
+bool isPtrToIntTo(llvm::Value *value, llvm::Value *expected) {
+  if (auto *constant = llvm::dyn_cast<llvm::ConstantExpr>(value)) {
+    return constant->getOpcode() == llvm::Instruction::PtrToInt &&
+           constant->getOperand(0)->stripPointerCasts() == expected;
+  }
+  if (auto *cast = llvm::dyn_cast<llvm::PtrToIntInst>(value)) {
+    return cast->getPointerOperand()->stripPointerCasts() == expected;
+  }
+  return false;
+}
+
+std::vector<llvm::Value *> storeValuesOf(llvm::Function *function) {
+  std::vector<llvm::Value *> values;
+  if (function == nullptr) {
+    return values;
+  }
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      values.push_back(store->getValueOperand());
+    }
+  }
+  return values;
+}
+
+// `mov mem, imm`-shaped synthetic op: the third input is the constant
+// under test, lowered through PcodeLowerer::read() with this op as
+// CurrentOp, so Mnemonic/Body decide its ConstantAddressOrigin.
+notdec::bin2llvm::PcodeOpView constStoreOp(uint64_t address, uint64_t value,
+                                           const char *mnemonic,
+                                           const char *body) {
+  notdec::bin2llvm::PcodeOpView op;
+  op.Address = address;
+  op.InstructionSize = 7;
+  op.Opcode = notdec::bin2llvm::PcodeOpcode::Store;
+  op.OpcodeName = "STORE";
+  op.Mnemonic = mnemonic;
+  op.Body = body;
+  op.Inputs.push_back(constVarnode(0, 8));
+  op.Inputs.push_back(constVarnode(0x7000, 8));
+  op.Inputs.push_back(constVarnode(value, 8));
+  return op;
+}
+
+bool testPieRawImmediateConstantStaysScalar() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  // MOV EDX, 0x2000 in a PIE binary: a plain scalar (e.g. BUFSIZ),
+  // even though 0x2000 is a registered internal function entry.
+  program.Ops.push_back(constStoreOp(0x1000, 0x2000, "MOV", "EDX, 0x2000"));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "pie_raw_immediate_scalar";
+  config.EntryAddress = 0x1000;
+  config.AddressResolver.setBinaryKind(
+      notdec::bin2llvm::NativeBinaryKind::PieOrShared);
+  config.AddressResolver.addInternalFunction(0x2000, "internal_cb");
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  if (!expect(module != nullptr, errorMessage)) {
+    return false;
+  }
+  llvm::Function *function = module->getFunction(config.EntryFunctionName);
+  bool sawScalar = false;
+  for (llvm::Value *value : storeValuesOf(function)) {
+    auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value);
+    sawScalar |= constant != nullptr && constant->getZExtValue() == 0x2000;
+  }
+  return expect(function != nullptr, "PIE raw immediate function missing") &&
+         expect(sawScalar, "PIE raw immediate was not kept as ConstantInt") &&
+         expect(module->getFunction("internal_cb") == nullptr,
+                "PIE raw immediate materialized internal_cb as a function") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after PIE raw immediate test");
+}
+
+bool testPieLeaConstantSymbolizesInternalFunction() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.Ops.push_back(
+      constStoreOp(0x1000, 0x4ef0, "LEA", "RDI, [0x4ef0]"));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "pie_lea_internal";
+  config.EntryAddress = 0x1000;
+  config.AddressResolver.setBinaryKind(
+      notdec::bin2llvm::NativeBinaryKind::PieOrShared);
+  config.AddressResolver.addInternalFunction(0x4ef0, "internal_cb");
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  if (!expect(module != nullptr, errorMessage)) {
+    return false;
+  }
+  llvm::Function *function = module->getFunction(config.EntryFunctionName);
+  llvm::Function *callee = module->getFunction("internal_cb");
+  bool sawPtrToInt = false;
+  for (llvm::Value *value : storeValuesOf(function)) {
+    sawPtrToInt |= callee != nullptr && isPtrToIntTo(value, callee);
+  }
+  return expect(function != nullptr, "PIE LEA internal function missing") &&
+         expect(callee != nullptr, "PIE LEA internal callee missing") &&
+         expect(sawPtrToInt, "PIE LEA constant did not become ptrtoint") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after PIE LEA internal test");
+}
+
+bool testPieLeaConstantSymbolizesPltStub() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.Ops.push_back(
+      constStoreOp(0x1000, 0x1050, "LEA", "RDI, [0x1050]"));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "pie_lea_plt";
+  config.EntryAddress = 0x1000;
+  config.AddressResolver.setBinaryKind(
+      notdec::bin2llvm::NativeBinaryKind::PieOrShared);
+  config.AddressResolver.addExternalPltStub(0x1050, "strcmp");
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  if (!expect(module != nullptr, errorMessage)) {
+    return false;
+  }
+  llvm::Function *function = module->getFunction(config.EntryFunctionName);
+  llvm::Function *callee = module->getFunction("strcmp");
+  bool sawPtrToInt = false;
+  for (llvm::Value *value : storeValuesOf(function)) {
+    sawPtrToInt |= callee != nullptr && isPtrToIntTo(value, callee);
+  }
+  return expect(function != nullptr, "PIE LEA PLT function missing") &&
+         expect(callee != nullptr, "PIE LEA PLT callee missing") &&
+         expect(sawPtrToInt, "PIE LEA PLT constant did not become ptrtoint") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after PIE LEA PLT test");
+}
+
+bool testExecRawImmediateSymbolizesNonRuntimeFunctionOnly() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.Ops.push_back(
+      constStoreOp(0x1000, 0x401200, "MOV", "EDI, 0x401200"));
+  program.Ops.push_back(
+      constStoreOp(0x1007, 0x401000, "MOV", "EDI, 0x401000"));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "exec_raw_immediate";
+  config.EntryAddress = 0x1000;
+  config.AddressResolver.setBinaryKind(
+      notdec::bin2llvm::NativeBinaryKind::Executable);
+  config.AddressResolver.addInternalFunction(0x401200, "app_cb");
+  config.AddressResolver.addInternalFunction(0x401000, "runtime_glue_fn",
+                                             /*isRuntimeGlue=*/true);
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  if (!expect(module != nullptr, errorMessage)) {
+    return false;
+  }
+  llvm::Function *function = module->getFunction(config.EntryFunctionName);
+  llvm::Function *appCb = module->getFunction("app_cb");
+  bool sawAppPtrToInt = false;
+  bool sawRuntimeScalar = false;
+  for (llvm::Value *value : storeValuesOf(function)) {
+    sawAppPtrToInt |= appCb != nullptr && isPtrToIntTo(value, appCb);
+    auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value);
+    sawRuntimeScalar |=
+        constant != nullptr && constant->getZExtValue() == 0x401000;
+  }
+  return expect(function != nullptr, "ET_EXEC raw immediate function missing") &&
+         expect(appCb != nullptr, "ET_EXEC app_cb declaration missing") &&
+         expect(sawAppPtrToInt,
+                "ET_EXEC raw immediate did not symbolize app function") &&
+         expect(sawRuntimeScalar,
+                "ET_EXEC runtime glue constant was symbolized") &&
+         expect(module->getFunction("runtime_glue_fn") == nullptr,
+                "ET_EXEC runtime glue was materialized as a function") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after ET_EXEC raw immediate test");
+}
+
+bool testCopyAndGotExternalDataLowerToGlobals() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+
+  auto copyOp = [](uint64_t address, notdec::bin2llvm::VarnodeView output,
+                   notdec::bin2llvm::VarnodeView input) {
+    notdec::bin2llvm::PcodeOpView op;
+    op.Address = address;
+    op.InstructionSize = 7;
+    op.Opcode = notdec::bin2llvm::PcodeOpcode::Copy;
+    op.OpcodeName = "COPY";
+    op.Mnemonic = "MOV";
+    op.Output = std::move(output);
+    op.Inputs.push_back(std::move(input));
+    return op;
+  };
+
+  // ram[0x8020] = 0x1234 writes the COPY external object @stdout.
+  program.Ops.push_back(
+      copyOp(0x1000, ramVarnode(0x8020, 8), constVarnode(0x1234, 8)));
+  // ram[0x9010] = ram[0x8020] loads @stdout contents.
+  program.Ops.push_back(
+      copyOp(0x1007, ramVarnode(0x9010, 8), ramVarnode(0x8020, 8)));
+  // ram[0x9018] = ram[0x3fd0] materializes &@ext_var from its GOT slot.
+  program.Ops.push_back(
+      copyOp(0x100e, ramVarnode(0x9018, 8), ramVarnode(0x3fd0, 8)));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "external_data_slots";
+  config.EntryAddress = 0x1000;
+  config.AddressResolver.setBinaryKind(
+      notdec::bin2llvm::NativeBinaryKind::Executable);
+  config.AddressResolver.addCopyExternalDataSlot(0x8020, "stdout");
+  config.AddressResolver.addGotExternalDataSlot(0x3fd0, "ext_var");
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  if (!expect(module != nullptr, errorMessage)) {
+    return false;
+  }
+  llvm::Function *function = module->getFunction(config.EntryFunctionName);
+  llvm::GlobalVariable *stdoutGlobal = module->getGlobalVariable("stdout");
+  llvm::GlobalVariable *extVarGlobal = module->getGlobalVariable("ext_var");
+
+  bool storedToStdout = false;
+  bool loadedFromStdout = false;
+  bool sawExtVarPtrToInt = false;
+  if (function != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        storedToStdout |= stdoutGlobal != nullptr &&
+                          store->getPointerOperand()->stripPointerCasts() ==
+                              stdoutGlobal;
+        sawExtVarPtrToInt |= extVarGlobal != nullptr &&
+                             isPtrToIntTo(store->getValueOperand(),
+                                          extVarGlobal);
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        loadedFromStdout |= stdoutGlobal != nullptr &&
+                            load->getPointerOperand()->stripPointerCasts() ==
+                                stdoutGlobal;
+      }
+    }
+  }
+
+  return expect(function != nullptr, "external data function missing") &&
+         expect(stdoutGlobal != nullptr &&
+                     stdoutGlobal->getLinkage() ==
+                         llvm::GlobalValue::ExternalLinkage,
+                 "COPY external @stdout global missing or not external") &&
+         expect(extVarGlobal != nullptr &&
+                     extVarGlobal->getLinkage() ==
+                         llvm::GlobalValue::ExternalLinkage,
+                 "GOT external @ext_var global missing or not external") &&
+         expect(stdoutGlobal != nullptr && stdoutGlobal->isDeclaration(),
+                "COPY external @stdout global is not an external declaration") &&
+         expect(extVarGlobal != nullptr && extVarGlobal->isDeclaration(),
+                "GOT external @ext_var global is not an external declaration") &&
+         expect(storedToStdout, "COPY slot write did not store to @stdout") &&
+         expect(loadedFromStdout, "COPY slot read did not load from @stdout") &&
+         expect(sawExtVarPtrToInt,
+                 "GOT data slot read did not become ptrtoint @ext_var") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                 "module failed verifier after external data test");
+}
+
 bool testFunctionPointerMetadataRoundTrip() {
   llvm::LLVMContext context;
   llvm::Module module("relocation-metadata", context);
@@ -1974,28 +2258,50 @@ bool testFunctionPointerMetadataRoundTrip() {
       llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 1));
 
   std::vector<notdec::bin2llvm::NativeFunctionPointerSlot> slots = {
-      {0x2000, 8, "slot_target"}, {0x2008, 8, "missing_target"}};
+      {0x2000, 8, "slot_target", true}, {0x2008, 8, "missing_target"}};
   notdec::bin2llvm::attachNativeFunctionPointerMetadata(module, slots);
   auto parsed = notdec::bin2llvm::readNativeFunctionPointerMetadata(module);
 
   bool foundTarget = false;
   bool missingTargetIsNull = false;
+  bool relroFlagPreserved = false;
+  bool mutableFlagPreserved = false;
   for (const auto &slot : parsed) {
+    if (slot.Address == 0x2000 && slot.Width == 8 &&
+        slot.Target == target && slot.IsRelroImmutable) {
+      relroFlagPreserved = true;
+    }
     if (slot.Address == 0x2000 && slot.Width == 8 &&
         slot.Target == target) {
       foundTarget = true;
     }
     if (slot.Address == 0x2008) {
       missingTargetIsNull = slot.Target == nullptr;
+      mutableFlagPreserved = !slot.IsRelroImmutable;
+    }
+  }
+  // Written nodes must be 4-operand {address, width, name, relroFlag}.
+  bool nodesAreFourOperand = false;
+  if (llvm::NamedMDNode *named =
+          module.getNamedMetadata("notdec.relocation.function_pointer")) {
+    nodesAreFourOperand = named->getNumOperands() == 2;
+    for (llvm::MDNode *node : named->operands()) {
+      nodesAreFourOperand &= node != nullptr && node->getNumOperands() == 4;
     }
   }
 
   return expect(parsed.size() == 2, "metadata round-trip lost slots") &&
          expect(foundTarget, "metadata function target was not resolved") &&
          expect(missingTargetIsNull,
-                "missing metadata target was not reported as null") &&
+                 "missing metadata target was not reported as null") &&
+         expect(nodesAreFourOperand,
+                "function-pointer metadata nodes are not 4-operand") &&
+         expect(relroFlagPreserved,
+                "RELRO immutable flag did not round-trip as true") &&
+         expect(mutableFlagPreserved,
+                "mutable slot flag did not round-trip as false") &&
          expect(!llvm::verifyModule(module, &llvm::errs()),
-                "module failed verifier after metadata attach");
+                 "module failed verifier after metadata attach");
 }
 
 bool testFunctionPointerSlotPromotesToDirectCall() {
@@ -2173,6 +2479,76 @@ bool testEscapedFunctionPointerSlotIsNotPromoted() {
                 "call through escaped slot was rewritten") &&
          expect(!llvm::verifyModule(module, &llvm::errs()),
                 "module failed verifier after escaped slot test");
+}
+
+bool testRelroFunctionPointerSlotPromotesDespiteEscape() {
+  llvm::LLVMContext context;
+  llvm::Module module("function-pointer-slot-relro-escaped", context);
+  module.setDataLayout("e-p:64:64");
+
+  auto *functionType =
+      llvm::FunctionType::get(llvm::Type::getInt64Ty(context), {}, false);
+  llvm::Function *target = llvm::Function::Create(
+      functionType, llvm::GlobalValue::InternalLinkage, "slot_target", module);
+  llvm::BasicBlock *targetEntry =
+      llvm::BasicBlock::Create(context, "entry", target);
+  llvm::IRBuilder<> targetBuilder(targetEntry);
+  targetBuilder.CreateRet(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 1));
+
+  auto *registerType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {llvm::Type::getInt64Ty(context)},
+      false);
+  llvm::Function *escape = llvm::Function::Create(
+      registerType, llvm::GlobalValue::ExternalLinkage, "escape_sink", module);
+
+  llvm::Function *caller = llvm::Function::Create(
+      functionType, llvm::GlobalValue::ExternalLinkage, "slot_caller", module);
+  llvm::BasicBlock *callerEntry =
+      llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(callerEntry);
+  llvm::Constant *slotAddress = llvm::ConstantExpr::getIntToPtr(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0x6000),
+      llvm::PointerType::get(context, 0));
+  llvm::Value *loaded = builder.CreateLoad(
+      llvm::Type::getInt64Ty(context), slotAddress);
+  // The slot address escapes as a plain integer, exactly as in
+  // testEscapedFunctionPointerSlotIsNotPromoted; the RELRO flag is the
+  // only difference, and it must allow promotion.
+  builder.CreateCall(
+      escape,
+      {llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0x6000)});
+  llvm::Value *callee = builder.CreateIntToPtr(
+      loaded, llvm::PointerType::get(context, 0));
+  builder.CreateCall(functionType, callee);
+  builder.CreateRet(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0));
+
+  std::vector<notdec::bin2llvm::NativeFunctionPointerSlot> slots = {
+      {0x6000, 8, "slot_target", true}};
+  notdec::bin2llvm::attachNativeFunctionPointerMetadata(module, slots);
+  auto summary = notdec::bin2llvm::runNativeFunctionPointerPromotion(module);
+
+  llvm::CallBase *rewrittenCall = nullptr;
+  for (llvm::Instruction &inst : llvm::instructions(caller)) {
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (call->getCalledFunction() != escape) {
+        rewrittenCall = call;
+      }
+    }
+  }
+
+  return expect(summary.SlotsWithKnownSingleTarget == 1,
+                "RELRO slot was not recognized as known single target") &&
+         expect(summary.SlotsWithEscapedAddress == 0,
+                "RELRO escaped slot was counted as escaped address") &&
+         expect(summary.IndirectCallsPromoted == 1,
+                "call through RELRO slot was not promoted") &&
+         expect(rewrittenCall != nullptr &&
+                    rewrittenCall->getCalledFunction() == target,
+                "call through RELRO slot was not rewritten to direct target") &&
+         expect(!llvm::verifyModule(module, &llvm::errs()),
+                "module failed verifier after RELRO escaped slot test");
 }
 
 bool testDynamicStoreMarksFunctionPointerSlotUnknown() {
@@ -3646,10 +4022,16 @@ int main() {
   ok &= testNonX64DoesNotSuppressCallStackEffect();
   ok &= testX86PcThunkCallFoldsToConstantBase();
   ok &= testFunctionAddressConstantBecomesFunctionReference();
+  ok &= testPieRawImmediateConstantStaysScalar();
+  ok &= testPieLeaConstantSymbolizesInternalFunction();
+  ok &= testPieLeaConstantSymbolizesPltStub();
+  ok &= testExecRawImmediateSymbolizesNonRuntimeFunctionOnly();
+  ok &= testCopyAndGotExternalDataLowerToGlobals();
   ok &= testFunctionPointerMetadataRoundTrip();
   ok &= testFunctionPointerSlotPromotesToDirectCall();
   ok &= testModifiedFunctionPointerSlotIsNotPromoted();
   ok &= testEscapedFunctionPointerSlotIsNotPromoted();
+  ok &= testRelroFunctionPointerSlotPromotesDespiteEscape();
   ok &= testDynamicStoreMarksFunctionPointerSlotUnknown();
   ok &= testPartialRegisterWriteUsesPartialWriteHelper();
   ok &= testPartialRegisterReadUsesPartialReadHelper();

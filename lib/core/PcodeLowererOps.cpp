@@ -71,8 +71,24 @@ llvm::Value *PcodeLowerer::read(const VarnodeView &varnode) {
     llvm::Type *type = intType(varnode.Size);
     if (varnode.Space == "const") {
       if (varnode.Size == pointerByteSize()) {
-        if (llvm::Function *function = functionForCodeAddress(varnode.Offset)) {
-          return Builder.CreatePtrToInt(function, type);
+        ResolvedConstant resolved = Config.AddressResolver.resolveConstant(
+            varnode.Offset, varnode.Size, currentConstantOrigin());
+        if (resolved.RefKind == ResolvedConstant::Kind::FunctionRef) {
+          return Builder.CreatePtrToInt(
+              getOrInsertVoidFunction(resolved.Name), type);
+        }
+        if (resolved.RefKind == ResolvedConstant::Kind::GlobalDataRef) {
+          if (llvm::GlobalVariable *global =
+                  externalDataGlobal(resolved.Name, type)) {
+            llvm::Value *value = Builder.CreatePtrToInt(global, type);
+            if (resolved.Offset != 0) {
+              value = Builder.CreateAdd(
+                  value,
+                  llvm::ConstantInt::get(
+                      type, static_cast<uint64_t>(resolved.Offset)));
+            }
+            return value;
+          }
         }
       }
       return llvm::ConstantInt::get(
@@ -85,6 +101,24 @@ llvm::Value *PcodeLowerer::read(const VarnodeView &varnode) {
     }
 
     if (varnode.Space == "ram") {
+      ResolvedMemorySlot slot = Config.AddressResolver.resolveStaticMemory(
+          varnode.Offset, varnode.Size, /*isWrite=*/false);
+      if (slot.SlotKind == ResolvedMemorySlot::Kind::CopyExternalData) {
+        if (llvm::GlobalVariable *global =
+                externalDataGlobal(slot.Name, type)) {
+          auto *load =
+              Builder.CreateLoad(type, global, valueName(varnode) + "_in");
+          load->setAlignment(llvm::Align(1));
+          return load;
+        }
+      } else if (slot.SlotKind ==
+                     ResolvedMemorySlot::Kind::GotExternalData &&
+                 varnode.Size == pointerByteSize()) {
+        if (llvm::GlobalVariable *global =
+                externalDataGlobal(slot.Name, type)) {
+          return Builder.CreatePtrToInt(global, type);
+        }
+      }
       auto *address =
           llvm::ConstantInt::get(intType(pointerByteSize()), varnode.Offset);
       auto *load = Builder.CreateLoad(type, memoryPointer(address),
@@ -128,20 +162,53 @@ std::optional<uint64_t> PcodeLowerer::sourceRam(const VarnodeView &varnode) cons
     return it->second;
   }
 
-llvm::Function *PcodeLowerer::functionForCodeAddress(uint64_t address) {
-    auto found = Config.CodeAddressTargets.find(address);
-    if (found == Config.CodeAddressTargets.end()) {
-      return nullptr;
-    }
-    llvm::Function *function = Module.getFunction(found->second);
-    if (function != nullptr) {
+llvm::Function *
+PcodeLowerer::getOrInsertVoidFunction(const std::string &name) {
+    if (llvm::Function *function = Module.getFunction(name)) {
       return function;
     }
     auto *functionType =
         llvm::FunctionType::get(llvm::Type::getVoidTy(Context), false);
-    return llvm::Function::Create(
-        functionType, llvm::GlobalValue::ExternalLinkage, found->second,
-        &Module);
+    return llvm::Function::Create(functionType,
+                                  llvm::GlobalValue::ExternalLinkage, name,
+                                  &Module);
+  }
+
+llvm::GlobalVariable *
+PcodeLowerer::externalDataGlobal(const std::string &name, llvm::Type *type) {
+    if (name.empty() || type == nullptr) {
+      return nullptr;
+    }
+    auto cached = ExternalDataGlobals.find(name);
+    if (cached != ExternalDataGlobals.end()) {
+      return cached->second;
+    }
+    if (llvm::GlobalVariable *existing = Module.getNamedGlobal(name)) {
+      ExternalDataGlobals.emplace(name, existing);
+      return existing;
+    }
+    // No global under this name yet. A same-named Function (if any) keeps
+    // its own symbol-table entry; LLVM gives the new global a unique
+    // internal name and the cache above keeps later lookups stable.
+    // External declaration only (@sym = external global <ty>): a `0`
+    // initializer would define the global here and let the optimizer fold
+    // never-written reads of it to 0.
+    auto *global = new llvm::GlobalVariable(
+        Module, type, /*isConstant=*/false,
+        llvm::GlobalValue::ExternalLinkage, /*Initializer=*/nullptr, name);
+    ExternalDataGlobals.emplace(name, global);
+    return global;
+  }
+
+ConstantAddressOrigin PcodeLowerer::currentConstantOrigin() const {
+    if (CurrentOp != nullptr && !CurrentOp->Mnemonic.empty()) {
+      if (CurrentOp->Mnemonic == "LEA" &&
+          CurrentOp->Body.find("[0x") != std::string::npos) {
+        return ConstantAddressOrigin::PcRelativeLea;
+      }
+      return ConstantAddressOrigin::RawImmediate;
+    }
+    return ConstantAddressOrigin::RawImmediate;
   }
 
 void PcodeLowerer::setSourceRam(const VarnodeView &varnode, std::optional<uint64_t> source) {
@@ -154,6 +221,11 @@ void PcodeLowerer::setSourceRam(const VarnodeView &varnode, std::optional<uint64
   }
 
 void PcodeLowerer::write(const VarnodeView &varnode, llvm::Value *value) {
+    if (varnode.IsRegister) {
+      // Any register write may replace a folded PIC base; the thunk-base
+      // write in lower() re-records its entry after this call returns.
+      PicBaseByVarnode.clear();
+    }
     SourceRamByVarnode.erase(varnodeKey(varnode));
     llvm::Value *resized = resize(value, varnode.Size);
     if (varnode.IsRegister && Registers != nullptr) {
@@ -176,6 +248,15 @@ void PcodeLowerer::write(const VarnodeView &varnode, llvm::Value *value) {
     // 只会停留在 SSA 缓存里：函数指针表、全局计数器这类写会直接从 IR 里消失。
     // 不写回缓存，读侧继续走 load，避免跨动态写/调用读到过期的缓存值。
     if (varnode.Space == "ram") {
+      ResolvedMemorySlot slot = Config.AddressResolver.resolveStaticMemory(
+          varnode.Offset, varnode.Size, /*isWrite=*/true);
+      if (slot.SlotKind == ResolvedMemorySlot::Kind::CopyExternalData) {
+        if (llvm::GlobalVariable *global =
+                externalDataGlobal(slot.Name, resized->getType())) {
+          Builder.CreateStore(resized, global)->setAlignment(llvm::Align(1));
+          return;
+        }
+      }
       llvm::Value *address = llvm::ConstantInt::get(
           intType(pointerByteSize()), varnode.Offset);
       Builder.CreateStore(resized, memoryPointer(address))
@@ -290,6 +371,49 @@ bool PcodeLowerer::lowerBinary(const PcodeOpView &op, std::string &errorMessage)
         sameVarnode(op.Inputs[0], op.Inputs[1])) {
       write(*op.Output, llvm::ConstantInt::get(intType(op.Output->Size), 0));
       return true;
+    }
+
+    if (op.Opcode == PcodeOpcode::IntAdd) {
+      // i386 PIC idiom: `lea target(%ebx), %eax` after a folded
+      // get_pc_thunk base. base+disp is a link-time address, so it can
+      // symbolize exactly like a PC-relative LEA constant.
+      for (size_t baseIndex = 0; baseIndex < 2; ++baseIndex) {
+        const VarnodeView &baseVarnode = op.Inputs[baseIndex];
+        const VarnodeView &dispVarnode = op.Inputs[1 - baseIndex];
+        auto baseIt = PicBaseByVarnode.find(varnodeKey(baseVarnode));
+        if (baseIt == PicBaseByVarnode.end() ||
+            dispVarnode.Space != "const") {
+          continue;
+        }
+        uint64_t address = baseIt->second + dispVarnode.Offset;
+        if (pointerByteSize() == 4) {
+          address &= 0xffffffffULL;
+        }
+        ResolvedConstant resolved = Config.AddressResolver.resolveConstant(
+            address, pointerByteSize(), ConstantAddressOrigin::PicBaseOffset);
+        if (resolved.RefKind == ResolvedConstant::Kind::FunctionRef) {
+          write(*op.Output,
+                Builder.CreatePtrToInt(getOrInsertVoidFunction(resolved.Name),
+                                       intType(pointerByteSize())));
+          return true;
+        }
+        if (resolved.RefKind == ResolvedConstant::Kind::GlobalDataRef) {
+          if (llvm::GlobalVariable *global = externalDataGlobal(
+                  resolved.Name, intType(pointerByteSize()))) {
+            llvm::Value *value =
+                Builder.CreatePtrToInt(global, intType(pointerByteSize()));
+            if (resolved.Offset != 0) {
+              value = Builder.CreateAdd(
+                  value,
+                  llvm::ConstantInt::get(
+                      intType(pointerByteSize()),
+                      static_cast<uint64_t>(resolved.Offset)));
+            }
+            write(*op.Output, value);
+            return true;
+          }
+        }
+      }
     }
 
     llvm::Value *lhs = resize(read(op.Inputs[0]), op.Output->Size);
@@ -885,15 +1009,13 @@ bool PcodeLowerer::lowerCall(const PcodeOpView &op, std::string &errorMessage) {
     // recovery exists.
     if (!op.Output) {
       if (auto target = directTarget(op, 0)) {
-        auto externalIt = Config.ExternalCallTargets.find(*target);
-        if (externalIt != Config.ExternalCallTargets.end()) {
-          lowerKnownVoidCall(externalIt->second);
-          return true;
-        }
-
-        auto it = Config.DirectCallTargets.find(*target);
-        if (it != Config.DirectCallTargets.end()) {
-          lowerKnownVoidCall(it->second);
+        ResolvedCallTarget resolved =
+            Config.AddressResolver.resolveDirectCall(*target);
+        if (resolved.TargetKind ==
+                ResolvedCallTarget::Kind::ExternalFunction ||
+            resolved.TargetKind ==
+                ResolvedCallTarget::Kind::InternalFunction) {
+          lowerKnownVoidCall(resolved.Name);
           return true;
         }
 
@@ -908,9 +1030,14 @@ bool PcodeLowerer::lowerCall(const PcodeOpView &op, std::string &errorMessage) {
 bool PcodeLowerer::lowerCallInd(const PcodeOpView &op, std::string &errorMessage) {
     if (!op.Output && requireInputCount(op, 1, errorMessage)) {
       if (auto gotAddress = sourceRam(op.Inputs[0])) {
-        auto it = Config.IndirectExternalCallTargets.find(*gotAddress);
-        if (it != Config.IndirectExternalCallTargets.end()) {
-          lowerKnownVoidCall(it->second);
+        ResolvedIndirectSlot slot =
+            Config.AddressResolver.resolveIndirectSlot(*gotAddress);
+        if (slot.SlotKind == ResolvedIndirectSlot::Kind::ExternalFunction ||
+            slot.SlotKind ==
+                ResolvedIndirectSlot::Kind::RelroInternalFunction) {
+          // A RELRO slot is immutable at runtime, so its target is as
+          // fixed as an external GOT slot.
+          lowerKnownVoidCall(slot.Name);
           return true;
         }
       }
@@ -1085,6 +1212,7 @@ bool PcodeLowerer::lowerOp(const PcodeOpView &op, std::string &errorMessage) {
     case PcodeOpcode::CallInd:
     case PcodeOpcode::CallOther:
       // 调用会隐式改写 caller-saved 寄存器，寄存器读缓存必须失效。
+      PicBaseByVarnode.clear();
       RegisterReadCache.clear();
       if (Registers != nullptr) {
         Registers->clearCachedRanges();

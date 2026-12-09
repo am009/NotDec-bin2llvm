@@ -1,5 +1,7 @@
 #pragma once
 
+#include "notdec-bin2llvm/link/NativeLinkedImage.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
@@ -290,6 +292,7 @@ public:
   explicit NativeProgramState(const LIEF::ELF::Binary &binary);
 
   const LIEF::ELF::Binary &binary() const { return Binary; }
+  const NativeLinkedImage &linkedImage() const { return LinkedImage; }
 
   uint8_t pointerSize() const { return PointerSize; }
   const std::vector<NativeMemoryRange> &memoryRanges() const {
@@ -373,6 +376,7 @@ public:
 private:
   const LIEF::ELF::Binary &Binary;
   uint8_t PointerSize = 8;
+  NativeLinkedImage LinkedImage;
   std::vector<NativeMemoryRange> MemoryRanges;
   std::vector<NativeSectionInfo> Sections;
   std::map<uint64_t, NativeFunctionSeed> FunctionSeeds;
@@ -450,5 +454,11 @@ bool isNativeRuntimeSeed(const NativeProgramState &state,
                          const NativeFunctionSeed &seed);
 bool isNativeRuntimeFunction(const NativeProgramState &state,
                              const NativeFunction &function);
+
+// Single entry point that turns finalized discovery facts (functions,
+// PLT stubs and linked-image relocations) into the address tables the
+// P-Code lowerer queries. Symbol names are allocated exactly once here.
+NativeAddressResolver buildNativeAddressResolver(
+    const NativeProgramState &state, bool skipRuntimeFunctions);
 
 } // namespace notdec::bin2llvm

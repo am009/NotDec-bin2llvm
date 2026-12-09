@@ -456,7 +456,12 @@ public:
 
   std::optional<uint64_t> sourceRam(const VarnodeView &varnode) const;
 
-  llvm::Function *functionForCodeAddress(uint64_t address);
+  llvm::Function *getOrInsertVoidFunction(const std::string &name);
+
+  llvm::GlobalVariable *externalDataGlobal(const std::string &name,
+                                           llvm::Type *type);
+
+  ConstantAddressOrigin currentConstantOrigin() const;
 
   void setSourceRam(const VarnodeView &varnode, std::optional<uint64_t> source);
 
@@ -590,6 +595,12 @@ private:
   std::set<size_t> SuppressedPcodeOpIndices;
   std::set<size_t> FloatWriteOpIndices;
   bool CurrentOpIsFloatWrite = false;
+  const PcodeOpView *CurrentOp = nullptr;
+  // i386 get_pc_thunk fold: varnodeKey(reg) -> PIC base value, valid
+  // only within the current block until a register write/call.
+  std::unordered_map<std::string, uint64_t> PicBaseByVarnode;
+  std::unordered_map<std::string, llvm::GlobalVariable *>
+      ExternalDataGlobals;
   std::map<size_t, std::pair<VarnodeView, uint64_t>> ThunkBaseWrites;
   std::map<size_t, X87WindowSpec> X87Groups;
   VarnodeView StVarnodes[2];

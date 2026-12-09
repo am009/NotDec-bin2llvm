@@ -753,13 +753,13 @@ bool PcodeLowerer::lowerTerminator(size_t blockIndex, size_t opIndex, const Pcod
         }
         auto blockIt = BlockForAddress.find(*target);
         if (blockIt == BlockForAddress.end()) {
-          auto externalIt = Config.ExternalCallTargets.find(*target);
-          if (externalIt != Config.ExternalCallTargets.end()) {
-            return lowerKnownVoidTailJump(externalIt->second);
-          }
-          auto directIt = Config.DirectCallTargets.find(*target);
-          if (directIt != Config.DirectCallTargets.end()) {
-            return lowerKnownVoidTailJump(directIt->second);
+          ResolvedCallTarget resolved =
+              Config.AddressResolver.resolveTailBranch(*target);
+          if (resolved.TargetKind ==
+                  ResolvedCallTarget::Kind::ExternalFunction ||
+              resolved.TargetKind ==
+                  ResolvedCallTarget::Kind::InternalFunction) {
+            return lowerKnownVoidTailJump(resolved.Name);
           }
           if (usesNativeCfg()) {
             if (!nativeRangesCoverAddress(*target)) {
@@ -815,14 +815,13 @@ bool PcodeLowerer::lowerTerminator(size_t blockIndex, size_t opIndex, const Pcod
           if (auto blockIt = BlockForAddress.find(*target);
               blockIt != BlockForAddress.end()) {
             trueBlock = blockIt->second;
-          } else if (auto externalIt = Config.ExternalCallTargets.find(*target);
-                     externalIt != Config.ExternalCallTargets.end()) {
-            trueBlock =
-                tailJumpBlockForKnownFunction(*target, externalIt->second);
-          } else if (auto directIt = Config.DirectCallTargets.find(*target);
-                     directIt != Config.DirectCallTargets.end()) {
-            trueBlock =
-                tailJumpBlockForKnownFunction(*target, directIt->second);
+          } else if (auto resolved =
+                         Config.AddressResolver.resolveTailBranch(*target);
+                     resolved.TargetKind ==
+                             ResolvedCallTarget::Kind::ExternalFunction ||
+                         resolved.TargetKind ==
+                             ResolvedCallTarget::Kind::InternalFunction) {
+            trueBlock = tailJumpBlockForKnownFunction(*target, resolved.Name);
           } else if (!nativeRangesCoverAddress(*target)) {
             trueBlock = tailJumpBlockForKnownFunction(
                 *target, addressFunctionName(*target));
@@ -892,9 +891,12 @@ bool PcodeLowerer::lowerTerminator(size_t blockIndex, size_t opIndex, const Pcod
         return false;
       }
       if (auto gotAddress = sourceRam(op.Inputs[0])) {
-        auto it = Config.IndirectExternalCallTargets.find(*gotAddress);
-        if (it != Config.IndirectExternalCallTargets.end()) {
-          return lowerKnownVoidTailJump(it->second);
+        ResolvedIndirectSlot slot =
+            Config.AddressResolver.resolveIndirectSlot(*gotAddress);
+        if (slot.SlotKind == ResolvedIndirectSlot::Kind::ExternalFunction ||
+            slot.SlotKind ==
+                ResolvedIndirectSlot::Kind::RelroInternalFunction) {
+          return lowerKnownVoidTailJump(slot.Name);
         }
       }
       if (usesNativeCfg()) {

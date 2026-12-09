@@ -67,6 +67,7 @@ bool PcodeLowerer::lower(const PcodeProgram &program, std::string &errorMessage)
       // computed before the split must remain visible.
       if (!isInternalPcodeBlock(blockIndex)) {
         Values.clear();
+        PicBaseByVarnode.clear();
       }
       llvm::BasicBlock *nativeFallback = usesNativeCfg() ? nullptr
                                                          : nextBlock(blockIndex);
@@ -74,11 +75,14 @@ bool PcodeLowerer::lower(const PcodeProgram &program, std::string &errorMessage)
       bool ended = false;
       for (size_t opIndex = start; opIndex < end; ++opIndex) {
         CurrentOpIsFloatWrite = FloatWriteOpIndices.count(opIndex) != 0;
+        CurrentOp = &program.Ops[opIndex];
         auto x87It = X87Groups.find(opIndex);
         if (x87It != X87Groups.end()) {
           if (!lowerX87Window(x87It->second, errorMessage)) {
+            CurrentOp = nullptr;
             return false;
           }
+          CurrentOp = nullptr;
           opIndex = x87It->second.End - 1;
           continue;
         }
@@ -88,7 +92,10 @@ bool PcodeLowerer::lower(const PcodeProgram &program, std::string &errorMessage)
             llvm::Value *value = llvm::ConstantInt::get(
                 intType(baseIt->second.first.Size), baseIt->second.second);
             write(baseIt->second.first, value);
+            PicBaseByVarnode[varnodeKey(baseIt->second.first)] =
+                baseIt->second.second;
           }
+          CurrentOp = nullptr;
           continue;
         }
 
@@ -96,15 +103,19 @@ bool PcodeLowerer::lower(const PcodeProgram &program, std::string &errorMessage)
         if (isTerminator(op.Opcode)) {
           if (!lowerTerminator(blockIndex, opIndex, op, nativeFallback,
                                errorMessage)) {
+            CurrentOp = nullptr;
             return false;
           }
+          CurrentOp = nullptr;
           ended = true;
           break;
         }
 
         if (!lowerOp(op, errorMessage)) {
+          CurrentOp = nullptr;
           return false;
         }
+        CurrentOp = nullptr;
         // 个别 op 会直接终止控制流（例如 ud2 的 invalidInstructionException
         // 归一到 llvm.trap + unreachable）。后续 p-code 已经不可达，不能继续
         // 往同一个块里插指令。
@@ -730,7 +741,8 @@ void PcodeLowerer::prepareX86CallReturnStackSuppression(const PcodeProgram &prog
 
 void PcodeLowerer::prepareX86PcThunkSuppression(const PcodeProgram &program) {
     ThunkBaseWrites.clear();
-    if (Config.ThunkCallTargets.empty()) {
+    PicBaseByVarnode.clear();
+    if (Config.AddressResolver.pcThunks().empty()) {
       return;
     }
 
@@ -750,13 +762,15 @@ void PcodeLowerer::prepareX86PcThunkSuppression(const PcodeProgram &program) {
           }
         }
       }
-      auto thunkIt = callTarget
-                         ? Config.ThunkCallTargets.find(*callTarget)
-                         : Config.ThunkCallTargets.end();
-      if (thunkIt == Config.ThunkCallTargets.end()) {
+      ResolvedCallTarget thunkTarget;
+      if (callTarget) {
+        thunkTarget = Config.AddressResolver.resolveDirectCall(*callTarget);
+      }
+      if (thunkTarget.TargetKind != ResolvedCallTarget::Kind::PcThunk) {
         start = end;
         continue;
       }
+      const std::string &thunkRegister = thunkTarget.Name;
 
       uint64_t fallthrough =
           program.Ops[start].Address + program.Ops[start].InstructionSize;
@@ -771,13 +785,13 @@ void PcodeLowerer::prepareX86PcThunkSuppression(const PcodeProgram &program) {
         }
         if (op.Opcode != PcodeOpcode::IntAdd || !op.Output ||
             !op.Output->IsRegister ||
-            op.Output->RegisterName != thunkIt->second) {
+            op.Output->RegisterName != thunkRegister) {
           continue;
         }
         bool hasBaseInput = false;
         std::optional<uint64_t> constInput;
         for (const VarnodeView &input : op.Inputs) {
-          if (input.IsRegister && input.RegisterName == thunkIt->second) {
+          if (input.IsRegister && input.RegisterName == thunkRegister) {
             hasBaseInput = true;
           } else if (input.Space == "const") {
             constInput = input.Offset;

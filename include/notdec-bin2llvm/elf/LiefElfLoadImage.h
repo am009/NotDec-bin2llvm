@@ -13,12 +13,17 @@ class Binary;
 
 namespace notdec::bin2llvm {
 
+class NativeLinkedImage;
+
 // LiefElfLoadImage adapts ELF loadable executable segments to libsla's byte
 // reader.  It deliberately keeps only a flat VA-to-byte view here: function
 // discovery, relocation handling, and CFG recovery stay outside this layer.
 class LiefElfLoadImage : public ghidra::LoadImage {
 public:
   LiefElfLoadImage(const LIEF::ELF::Binary &binary, std::ostream &errorStream);
+  // Same executable-segment view, sourced from the linked image that
+  // discovery already built (PT_LOAD bytes with .bss zero filled).
+  LiefElfLoadImage(const NativeLinkedImage &image, std::ostream &errorStream);
 
   void loadFill(unsigned char *ptr, int size,
                 const ghidra::Address &addr) override;

@@ -789,52 +789,6 @@ std::unordered_map<uint64_t, uint64_t> blockRangesByStart(
   return ranges;
 }
 
-std::string uniqueFunctionName(const std::string &baseName,
-                               std::set<std::string> &usedNames) {
-  std::string name = baseName.empty() ? "notdec_native_function" : baseName;
-  std::string unique = name;
-  unsigned index = 1;
-  while (!usedNames.insert(unique).second) {
-    unique = name + "_" + std::to_string(index++);
-  }
-  return unique;
-}
-
-std::string nativeFunctionLlvmName(const notdec::bin2llvm::NativeFunction &func,
-                                   std::set<std::string> &usedNames) {
-  if (!func.Name.empty()) {
-    return uniqueFunctionName(sanitizeLlvmFunctionName(func.Name), usedNames);
-  }
-  return uniqueFunctionName(entryFunctionName(func.Entry), usedNames);
-}
-
-std::string externalFunctionLlvmName(const std::string &symbolName,
-                                     std::set<std::string> &usedNames) {
-  std::string name = sanitizeLlvmFunctionName(symbolName);
-  if (name.empty()) {
-    name = "notdec_external_function";
-  }
-  return uniqueFunctionName(name, usedNames);
-}
-
-struct NativeCallTargets {
-  std::unordered_map<uint64_t, std::string> Direct;
-  std::unordered_map<uint64_t, std::string> External;
-  std::unordered_map<uint64_t, std::string> IndirectExternal;
-};
-
-std::optional<notdec::bin2llvm::NativeSectionInfo>
-sectionByName(const notdec::bin2llvm::NativeProgramState &state,
-              const std::string &name) {
-  for (const notdec::bin2llvm::NativeSectionInfo &section :
-       state.sections()) {
-    if (section.Name == name) {
-      return section;
-    }
-  }
-  return std::nullopt;
-}
-
 bool shouldLowerNativeFunction(
     const notdec::bin2llvm::NativeProgramState &state,
     const notdec::bin2llvm::NativeFunction &function,
@@ -853,75 +807,23 @@ bool shouldLowerNativeFunction(
 // 产物里也没有调用者，直接跳过；带 --skip-runtime 时它们本来就会被跳过。
 bool isPltStubAddress(const notdec::bin2llvm::NativeProgramState &state,
                       uint64_t address) {
+  const notdec::bin2llvm::NativeLinkedImage &image = state.linkedImage();
+  if (image.pltEntryAtStub(address) != nullptr) {
+    return true;
+  }
   static constexpr const char *PltSections[] = {".plt", ".plt.got", ".plt.sec"};
-  for (const char *name : PltSections) {
-    std::optional<notdec::bin2llvm::NativeSectionInfo> section =
-        sectionByName(state, name);
-    if (section && address >= section->Address &&
-        address < section->Address + section->Size) {
+  for (const notdec::bin2llvm::NativeLinkedSection &section :
+       image.sections()) {
+    bool isPltSection = false;
+    for (const char *name : PltSections) {
+      isPltSection |= section.Name == name;
+    }
+    if (isPltSection && address >= section.Address &&
+        address < section.Address + section.Size) {
       return true;
     }
   }
   return false;
-}
-
-NativeCallTargets planNativeCallTargets(
-    const notdec::bin2llvm::NativeProgramState &state,
-    bool skipRuntimeFunctions) {
-  NativeCallTargets targets;
-  std::set<std::string> usedNames;
-  std::unordered_map<std::string, std::string> externalNamesBySymbol;
-  auto externalNameFor = [&](const std::string &symbolName) -> std::string {
-    auto it = externalNamesBySymbol.find(symbolName);
-    if (it != externalNamesBySymbol.end()) {
-      return it->second;
-    }
-    std::string name = externalFunctionLlvmName(symbolName, usedNames);
-    externalNamesBySymbol.emplace(symbolName, name);
-    return name;
-  };
-
-  for (const auto &[entry, function] : state.functions()) {
-    (void)entry;
-    if (!shouldLowerNativeFunction(state, function, skipRuntimeFunctions)) {
-      continue;
-    }
-    targets.Direct.emplace(function.Entry,
-                           nativeFunctionLlvmName(function, usedNames));
-  }
-
-  for (const notdec::bin2llvm::NativePltEntry &entry : state.pltEntries()) {
-    if (entry.SymbolName.empty()) {
-      continue;
-    }
-    std::string name = externalNameFor(entry.SymbolName);
-    targets.External.emplace(entry.StubAddress, name);
-    targets.IndirectExternal.emplace(entry.GotAddress, name);
-  }
-
-  std::optional<notdec::bin2llvm::NativeSectionInfo> plt =
-      sectionByName(state, ".plt");
-  std::optional<notdec::bin2llvm::NativeSectionInfo> got =
-      sectionByName(state, ".got");
-  if (plt && got) {
-    targets.IndirectExternal.emplace(
-        got->Address + 16, externalNameFor("notdec_plt0_resolver"));
-  }
-
-  for (const notdec::bin2llvm::NativeRelocationInfo &relocation :
-       state.relocations()) {
-    if (relocation.SymbolName.empty() || relocation.Status != "external") {
-      continue;
-    }
-    if (relocation.TypeName != "X86_64_GLOB_DAT" &&
-        relocation.TypeName != "X86_GLOB_DAT") {
-      continue;
-    }
-    targets.IndirectExternal.emplace(relocation.Address,
-                                     externalNameFor(relocation.SymbolName));
-  }
-
-  return targets;
 }
 
 bool moduleVerifies(const llvm::Module &module, std::string &message) {
@@ -938,9 +840,10 @@ bool moduleVerifies(const llvm::Module &module, std::string &message) {
 void attachMemoryMapMetadata(
     llvm::Module &module, const notdec::bin2llvm::NativeProgramState &state) {
   llvm::LLVMContext &context = module.getContext();
+  const notdec::bin2llvm::NativeLinkedImage &image = state.linkedImage();
   std::vector<llvm::Metadata *> entries;
-  for (const notdec::bin2llvm::NativeMemoryRange &range :
-       state.memoryRanges()) {
+  for (const notdec::bin2llvm::NativeLinkedMemoryRange &range :
+       image.memoryRanges()) {
     std::vector<llvm::Metadata *> fields = {
         llvm::MDString::get(context, "start=0x" + hexAddress(range.Start)),
         llvm::MDString::get(context, "end=0x" + hexAddress(range.end())),
@@ -953,11 +856,28 @@ void attachMemoryMapMetadata(
         llvm::MDString::get(context,
                             std::string("execute=") +
                                 (range.Executable ? "true" : "false")),
+        llvm::MDString::get(
+            context, std::string("relro=") +
+                         (image.isRelroAddress(range.Start) ? "true" : "false")),
     };
     entries.push_back(llvm::MDNode::get(context, fields));
   }
   module.getOrInsertNamedMetadata("notdec.memory_map")->addOperand(
       llvm::MDNode::get(context, entries));
+  // Precise PT_GNU_RELRO ranges: a PT_LOAD range can be only partly
+  // RELRO-frozen, so the per-range flag above is complemented by the
+  // exact [start, end) intervals recorded here.
+  std::vector<llvm::Metadata *> relroEntries;
+  for (const notdec::bin2llvm::NativeAddressRange &range :
+       image.relroRanges()) {
+    std::vector<llvm::Metadata *> fields = {
+        llvm::MDString::get(context, "start=0x" + hexAddress(range.Start)),
+        llvm::MDString::get(context, "end=0x" + hexAddress(range.End)),
+    };
+    relroEntries.push_back(llvm::MDNode::get(context, fields));
+  }
+  module.getOrInsertNamedMetadata("notdec.relro")->addOperand(
+      llvm::MDNode::get(context, relroEntries));
 }
 
 bool attachDefaultAbiMetadata(
@@ -998,29 +918,10 @@ std::unique_ptr<llvm::Module> buildConfirmedModule(
     const notdec::bin2llvm::SleighSpecOptions &specOptions,
     notdec::bin2llvm::PcodeMemoryModel memoryModel,
     bool skipRuntimeFunctions,
+    const notdec::bin2llvm::NativeAddressResolver &addressResolver,
     std::string &errorMessage) {
   auto module =
       std::make_unique<llvm::Module>("notdec.bin2llvm.native.confirmed", context);
-
-  NativeCallTargets callTargets =
-      planNativeCallTargets(state, skipRuntimeFunctions);
-  std::unordered_map<uint64_t, std::string> thunkCallTargets;
-  std::unordered_map<uint64_t, std::string> codeAddressTargets;
-  for (const auto &[entry, function] : state.functions()) {
-    if (function.IsPcThunk) {
-      thunkCallTargets.emplace(entry, function.PcThunkRegister);
-      continue;
-    }
-    // PLT stubs are external call targets, not local functions.  Do not
-    // materialize an address that belongs to an external stub as a local body.
-    if (callTargets.External.count(entry) != 0) {
-      continue;
-    }
-    auto target = callTargets.Direct.find(entry);
-    if (target != callTargets.Direct.end()) {
-      codeAddressTargets.emplace(entry, target->second);
-    }
-  }
 
   unsigned appended = 0;
   unsigned skippedRuntime = 0;
@@ -1058,17 +959,13 @@ std::unique_ptr<llvm::Module> buildConfirmedModule(
     config.ModuleName = "notdec.bin2llvm.native.confirmed.check";
     config.MemoryModel = memoryModel;
     config.EntryAddress = function.Entry;
-    auto nameIt = callTargets.Direct.find(function.Entry);
-    if (nameIt == callTargets.Direct.end()) {
+    auto resolverIt = addressResolver.internalFunctions().find(function.Entry);
+    if (resolverIt == addressResolver.internalFunctions().end()) {
       continue;
     }
-    config.EntryFunctionName = nameIt->second;
+    config.EntryFunctionName = resolverIt->second.Name;
     config.EntryFunctionLinkage = nativeFunctionLinkage(state, function);
-    config.DirectCallTargets = callTargets.Direct;
-    config.CodeAddressTargets = codeAddressTargets;
-    config.ExternalCallTargets = callTargets.External;
-    config.IndirectExternalCallTargets = callTargets.IndirectExternal;
-    config.ThunkCallTargets = thunkCallTargets;
+    config.AddressResolver = addressResolver;
     config.BlockRanges = blockRangesByStart(function);
     config.BlockSuccessors = blockSuccessors(function);
 
@@ -1797,8 +1694,28 @@ int main(int argc, char **argv) {
       }
     }
 
-    notdec::bin2llvm::LiefElfLoadImage loadImage(*binary, std::cerr);
-    if (!loadImage.hasExecutableBytes()) {
+    // One address resolver for the whole run (--all-confirmed included):
+    // confirmed lowering, function-pointer slot metadata, preserved
+    // functions and function identities all consume this same table
+    // instead of rebuilding per-target plans.
+    std::optional<notdec::bin2llvm::NativeAddressResolver> addressResolver;
+    if (selectedState) {
+      addressResolver.emplace(notdec::bin2llvm::buildNativeAddressResolver(
+          *selectedState, options->SkipRuntimeFunctions));
+    }
+    // Single-function mode renames the entry function in the resolver
+    // below; relocated-slot entries snapshot the resolver name at build
+    // time, so remember the original name to translate slot metadata.
+    std::string renamedEntryResolverName;
+    std::string renamedEntryName;
+
+    std::optional<notdec::bin2llvm::LiefElfLoadImage> loadImage;
+    if (selectedState) {
+      loadImage.emplace(selectedState->linkedImage(), std::cerr);
+    } else {
+      loadImage.emplace(*binary, std::cerr);
+    }
+    if (!loadImage->hasExecutableBytes()) {
       return 1;
     }
 
@@ -1806,18 +1723,19 @@ int main(int argc, char **argv) {
     std::string errorMessage;
     std::unique_ptr<llvm::Module> module;
     if (options->AllConfirmed) {
-      module = buildConfirmedModule(context, *selectedState, loadImage,
+      module = buildConfirmedModule(context, *selectedState, *loadImage,
                                     options->SpecOptions, options->MemoryModel,
-                                    options->SkipRuntimeFunctions, errorMessage);
+                                    options->SkipRuntimeFunctions,
+                                    *addressResolver, errorMessage);
     } else {
       notdec::bin2llvm::PcodeProgram program;
       if (!options->FunctionBlockRanges.empty()) {
         program = notdec::bin2llvm::collectSleighPcodeRanges(
-            loadImage, options->SpecOptions, options->FunctionBlockRanges,
+            *loadImage, options->SpecOptions, options->FunctionBlockRanges,
             std::cerr, /*preserveRangeOrder=*/true);
       } else {
         program = notdec::bin2llvm::collectSleighPcode(
-            loadImage, options->SpecOptions, options->Address, options->Length,
+            *loadImage, options->SpecOptions, options->Address, options->Length,
             std::cerr);
       }
       if (program.Ops.empty() && options->FunctionBlockRanges.empty()) {
@@ -1834,12 +1752,6 @@ int main(int argc, char **argv) {
       }
       if (options->FunctionEntry) {
         config.EntryAddress = *options->FunctionEntry;
-        NativeCallTargets callTargets =
-            selectedState ? planNativeCallTargets(
-                                *selectedState, options->SkipRuntimeFunctions)
-                          : planNativeCallTargets(
-                                runNativeDiscovery(*binary, *options),
-                                options->SkipRuntimeFunctions);
         if (selectedState) {
           if (const notdec::bin2llvm::NativeFunction *function =
                   selectedState->functionAt(*options->FunctionEntry)) {
@@ -1847,11 +1759,21 @@ int main(int argc, char **argv) {
                 nativeFunctionLinkage(*selectedState, *function);
           }
         }
-        callTargets.Direct[*options->FunctionEntry] = config.EntryFunctionName;
-        config.DirectCallTargets = std::move(callTargets.Direct);
-        config.ExternalCallTargets = std::move(callTargets.External);
-        config.IndirectExternalCallTargets =
-            std::move(callTargets.IndirectExternal);
+        if (addressResolver) {
+          auto existing = addressResolver->internalFunctions().find(
+              *options->FunctionEntry);
+          bool glue = existing !=
+                          addressResolver->internalFunctions().end() &&
+                      existing->second.IsRuntimeGlue;
+          if (existing != addressResolver->internalFunctions().end() &&
+              existing->second.Name != config.EntryFunctionName) {
+            renamedEntryResolverName = existing->second.Name;
+            renamedEntryName = config.EntryFunctionName;
+          }
+          addressResolver->addInternalFunction(
+              *options->FunctionEntry, config.EntryFunctionName, glue);
+          config.AddressResolver = *addressResolver;
+        }
         config.BlockRanges = blockRangesByStart(options->FunctionBlockRanges);
         config.BlockSuccessors = options->FunctionBlockSuccessors;
       }
@@ -1876,27 +1798,23 @@ int main(int argc, char **argv) {
     std::set<std::string> preservedFunctions;
     std::vector<notdec::bin2llvm::NativeFunctionPointerSlot>
         functionPointerSlots;
-    if (selectedState) {
-      NativeCallTargets plannedTargets = planNativeCallTargets(
-          *selectedState, options->SkipRuntimeFunctions);
-      for (const auto &[slot, target] : selectedState->relocatedPointers()) {
-        auto targetIt = plannedTargets.Direct.find(target);
-        if (targetIt == plannedTargets.Direct.end()) {
-          continue;
-        }
-        // Runtime glue (_start, frame_dummy, __do_global_dtors_aux, ...) stays
-        // numeric: a symbolic initializer would keep its body alive and add
-        // register residue that the earlier stage deliberately dropped.
-        const notdec::bin2llvm::NativeFunction *function =
-            selectedState->functionAt(target);
-        if (function == nullptr ||
-            notdec::bin2llvm::isNativeRuntimeFunction(*selectedState,
-                                                      *function)) {
-          continue;
+    if (selectedState && addressResolver) {
+      // The resolver only records relocated slots whose target is a known
+      // non-glue internal function, so runtime glue (_start, frame_dummy,
+      // __do_global_dtors_aux, ...) stays numeric: a symbolic initializer
+      // would keep its body alive and add register residue that the
+      // earlier stage deliberately dropped.
+      for (const auto &[slot, slotInfo] :
+           addressResolver->relocatedInternalFunctionSlots()) {
+        std::string targetName = slotInfo.Name;
+        if (!renamedEntryResolverName.empty() &&
+            targetName == renamedEntryResolverName) {
+          targetName = renamedEntryName;
         }
         functionPointerSlots.push_back(
-            {slot, selectedState->pointerSize(), targetIt->second});
-        preservedFunctions.insert(targetIt->second);
+            {slot, selectedState->pointerSize(), targetName,
+             slotInfo.IsRelroImmutable});
+        preservedFunctions.insert(targetName);
       }
     }
     // Record the slot facts on the module; the IR keeps its lifted
@@ -1909,16 +1827,15 @@ int main(int argc, char **argv) {
       return 1;
     }
     std::vector<notdec::bin2llvm::NativeFunctionIdentity> functionIdentities;
-    if (selectedState) {
-      NativeCallTargets plannedTargets = planNativeCallTargets(
-          *selectedState, options->SkipRuntimeFunctions);
-      for (const auto &[entry, function] : selectedState->functions()) {
-        auto targetIt = plannedTargets.Direct.find(entry);
-        if (targetIt == plannedTargets.Direct.end()) {
+    if (selectedState && addressResolver) {
+      for (const auto &[entry, info] :
+           addressResolver->internalFunctions()) {
+        const notdec::bin2llvm::NativeFunction *function =
+            selectedState->functionAt(entry);
+        if (function == nullptr) {
           continue;
         }
-        functionIdentities.push_back(
-            {targetIt->second, function.Name, entry});
+        functionIdentities.push_back({info.Name, function->Name, entry});
       }
     }
 

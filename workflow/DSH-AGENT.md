@@ -144,7 +144,7 @@ TASK
 
 - **默认不加外层 `timeout`**，让工单自然运行到 `completed`（避免在最后编译/验收阶段被误杀）；
 - **必须显式设置上述代理环境变量**：`HTTPS_PROXY=http://10.12.190.56:8010`、`HTTP_PROXY=http://10.12.190.56:8010`、`NO_PROXY=127.0.0.1,localhost,::1` 一方面覆盖从 `agy` 父进程继承的 `socks5://` 代理（`dsh` 不支持 SOCKS 代理），另一方面满足 `opencodefree / muse-ember-1.1-free` 所需的 HTTP 代理路由；
-- **模型配置集中管理**：本机 `~/.dsh/profiles/headless/cordis.patch.yml` 已默认配置为 `opencodefree / muse-ember-1.1-free`（使用 `~/.dsh/.env` 中的 `OPENCODEFREE_API_KEY`），调用方无需传 `--patch`（切勿传不兼容的 web profile patch，否则报 `NO_ADAPTER`）。
+- **模型与推理等级配置集中管理**：本机 `~/.dsh/profiles/headless/cordis.patch.yml` 已默认配置为 `opencodefree / muse-ember-1.1-free`，并将默认推理等级设为 `reasoningEffort: max`（在 `agent-default-model` 中配置，使用 `~/.dsh/.env` 中的 `OPENCODEFREE_API_KEY`）。调用方无需传 `--patch`（切勿传不兼容的 web profile patch，否则报 `NO_ADAPTER`）；可用 `dsh --profile headless --dump-config` 复核 `model: muse-ember-1.1-free` 与 `reasoningEffort: max` 已生效。
 
 ## 7. 判读结果
 

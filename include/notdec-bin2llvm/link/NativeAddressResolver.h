@@ -1,0 +1,160 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <set>
+#include <string>
+
+namespace notdec::bin2llvm {
+
+enum class NativeBinaryKind { Executable, PieOrShared, Relocatable };
+
+enum class ConstantAddressOrigin {
+  PcRelativeLea,
+  DirectMemoryAddr,
+  PicBaseOffset,
+  RawImmediate
+};
+
+struct ResolvedCallTarget {
+  enum class Kind { None, InternalFunction, ExternalFunction, PcThunk };
+  Kind TargetKind = Kind::None;
+  std::string Name;
+};
+
+struct ResolvedIndirectSlot {
+  enum class Kind {
+    None,
+    ExternalFunction,
+    RelroInternalFunction,
+    MutableRelocatedSlot
+  };
+  Kind SlotKind = Kind::None;
+  std::string Name;
+};
+
+struct ResolvedConstant {
+  enum class Kind { ScalarInteger, FunctionRef, GlobalDataRef };
+  Kind RefKind = Kind::ScalarInteger;
+  std::string Name;
+  int64_t Offset = 0;
+  bool IsExternal = false;
+};
+
+struct ResolvedMemorySlot {
+  enum class Kind {
+    NormalMemory,
+    GotExternalFunction,
+    GotExternalData,
+    CopyExternalData,
+    RelroPointerSlot,
+    MutableRelocatedSlot
+  };
+  Kind SlotKind = Kind::NormalMemory;
+  std::string Name;
+  bool IsRelroImmutable = false;
+};
+
+// Zero-LIEF address resolution tables shared by discovery and lowering.
+// The loader/link layer (NativeLinkedImage) fills these tables from ELF
+// facts; discovery/lowering consumers only query them.
+class NativeAddressResolver {
+public:
+  struct InternalFunctionEntry {
+    std::string Name;
+    bool IsRuntimeGlue = false;
+  };
+
+  struct RelocatedSlotEntry {
+    std::string Name;
+    bool IsRelroImmutable = false;
+  };
+
+  void setBinaryKind(NativeBinaryKind kind) { BinaryKind_ = kind; }
+  NativeBinaryKind binaryKind() const { return BinaryKind_; }
+
+  void setHasTextRelocations(bool hasTextRelocations) {
+    HasTextRelocations_ = hasTextRelocations;
+  }
+  bool hasTextRelocations() const { return HasTextRelocations_; }
+
+  void setPointerByteSize(uint32_t pointerByteSize) {
+    PointerByteSize_ = pointerByteSize;
+  }
+  uint32_t pointerByteSize() const { return PointerByteSize_; }
+
+  void addInternalFunction(uint64_t entry, std::string llvmName,
+                           bool isRuntimeGlue = false);
+  void addExternalPltStub(uint64_t stubVA, std::string llvmName);
+  void addPcThunk(uint64_t entry, std::string regName);
+  void addIndirectExternalFunctionSlot(uint64_t slotVA, std::string llvmName);
+  // Alias reflecting the GOT nature of an indirect external-function slot.
+  void addGotExternalFunctionSlot(uint64_t slotVA, std::string llvmName) {
+    addIndirectExternalFunctionSlot(slotVA, std::move(llvmName));
+  }
+  void addRelocatedInternalFunctionSlot(uint64_t slotVA, std::string llvmName,
+                                        bool isRelroImmutable);
+  void addCopyExternalDataSlot(uint64_t slotVA, std::string llvmName);
+  void addGotExternalDataSlot(uint64_t slotVA, std::string llvmName);
+  void addTextRelocationAddress(uint64_t va);
+  void markRuntimeGlueAddress(uint64_t va);
+
+  bool empty() const;
+
+  ResolvedCallTarget resolveDirectCall(uint64_t targetVA) const;
+  ResolvedCallTarget resolveTailBranch(uint64_t targetVA) const;
+  ResolvedIndirectSlot resolveIndirectSlot(uint64_t slotVA) const;
+  ResolvedConstant resolveConstant(uint64_t value, uint32_t byteSize,
+                                   ConstantAddressOrigin origin) const;
+  ResolvedMemorySlot resolveStaticMemory(uint64_t slotVA, uint32_t size,
+                                         bool isWrite) const;
+
+  bool isRuntimeGlueAddress(uint64_t va) const;
+  bool isPcThunk(uint64_t va) const;
+  bool isRelroImmutableSlot(uint64_t slotVA) const;
+
+  const std::map<uint64_t, InternalFunctionEntry> &internalFunctions() const {
+    return InternalFunctions_;
+  }
+  const std::map<uint64_t, std::string> &externalPltStubs() const {
+    return ExternalPltStubs_;
+  }
+  const std::map<uint64_t, std::string> &pcThunks() const { return PcThunks_; }
+  const std::map<uint64_t, std::string> &
+  indirectExternalFunctionSlots() const {
+    return IndirectExternalFunctionSlots_;
+  }
+  const std::map<uint64_t, RelocatedSlotEntry> &
+  relocatedInternalFunctionSlots() const {
+    return RelocatedInternalFunctionSlots_;
+  }
+  const std::map<uint64_t, std::string> &copyExternalDataSlots() const {
+    return CopyExternalDataSlots_;
+  }
+  const std::map<uint64_t, std::string> &gotExternalDataSlots() const {
+    return GotExternalDataSlots_;
+  }
+  const std::set<uint64_t> &textRelocationAddresses() const {
+    return TextRelocationAddresses_;
+  }
+  const std::set<uint64_t> &runtimeGlueAddresses() const {
+    return RuntimeGlueAddresses_;
+  }
+
+private:
+  NativeBinaryKind BinaryKind_ = NativeBinaryKind::Executable;
+  bool HasTextRelocations_ = false;
+  uint32_t PointerByteSize_ = 8;
+
+  std::map<uint64_t, InternalFunctionEntry> InternalFunctions_;
+  std::map<uint64_t, std::string> ExternalPltStubs_;
+  std::map<uint64_t, std::string> PcThunks_;
+  std::map<uint64_t, std::string> IndirectExternalFunctionSlots_;
+  std::map<uint64_t, RelocatedSlotEntry> RelocatedInternalFunctionSlots_;
+  std::map<uint64_t, std::string> CopyExternalDataSlots_;
+  std::map<uint64_t, std::string> GotExternalDataSlots_;
+  std::set<uint64_t> TextRelocationAddresses_;
+  std::set<uint64_t> RuntimeGlueAddresses_;
+};
+
+} // namespace notdec::bin2llvm

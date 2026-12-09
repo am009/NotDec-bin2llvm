@@ -859,21 +859,12 @@ matchX86PicI32OffsetDispatch(const NativeProgramState &state,
 
 bool isExternalFunctionPointerRelocationAt(const NativeProgramState &state,
                                            uint64_t address) {
-  LIEF::ELF::ARCH arch = state.binary().header().machine_type();
-  if (!supportsRelocationPltAnalysis(arch)) {
-    return false;
-  }
-  for (const NativeRelocationInfo &relocation : state.relocations()) {
-    if (relocation.Address != address || relocation.Status != "external" ||
-        relocation.SymbolName.empty()) {
-      continue;
-    }
-    LIEF::ELF::Relocation::TYPE type =
-        static_cast<LIEF::ELF::Relocation::TYPE>(relocation.Type);
-    return isGlobDatRelocation(arch, type) ||
-           isAbsoluteExternalFunctionPointerRelocation(arch, type);
-  }
-  return false;
+  const NativeRelocatedSlot *slot = state.linkedImage().relocationAt(address);
+  return slot != nullptr && slot->Status == "external" &&
+         !slot->SymbolName.empty() &&
+         (slot->Kind == NativeRelocationKind::GlobDat ||
+          (slot->Kind == NativeRelocationKind::Absolute &&
+           slot->SymbolIsFunction));
 }
 
 std::optional<X86ExternalFunctionPointerMatch>

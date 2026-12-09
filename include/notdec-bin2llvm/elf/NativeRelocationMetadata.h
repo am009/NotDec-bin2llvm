@@ -20,12 +20,18 @@ struct NativeFunctionPointerSlot {
   uint64_t Address = 0;
   uint64_t Width = 0;
   std::string FunctionName;
+  bool IsRelroImmutable = false;
 };
 
 // Metadata schema (module named metadata):
 //
 //   !notdec.relocation.function_pointer = !{!0, !1, ...}
-//   !0 = !{i64 <address>, i64 <width>, !"<function name>"}
+//   !0 = !{i64 <address>, i64 <width>, !"<function name>", i64 <relroFlag>}
+//
+// <relroFlag> is 1 when the slot lies in a PT_GNU_RELRO range (frozen
+// read-only after relocation) and 0 otherwise. Readers also accept the
+// legacy 3-operand form without the flag (defaulting to 0) so older
+// snapshots still load.
 //
 // Attaching metadata does not rewrite any instruction: the lifted IR keeps its
 // absolute-address inttoptr form.  Passes that want to reason about relocated
@@ -39,6 +45,7 @@ struct NativeFunctionPointerSlotInfo {
   // Null when the recorded function is missing from the module (for example
   // when the slot was optimized away).
   llvm::Function *Target = nullptr;
+  bool IsRelroImmutable = false;
 };
 
 llvm::SmallVector<NativeFunctionPointerSlotInfo, 16>
