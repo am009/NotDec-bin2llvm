@@ -96,4 +96,21 @@ if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
 
 ## 4. 执行与实测记录
 
-（待独立 `dsh` 会话执行并经编排者审计合流后补充）
+### 4.1 提交记录
+- **`1a41210`**（主 worktree，独立 `dsh` 会话 `/tmp/dsh-20261209-02.jsonl`，`exit=0`，`completed`）：
+  - 修改 `lib/passes/stack/NativeStackPadSlot.cpp` 与 `tests/native_stack_pad_slot_test.cpp`（新增 5 组正负例单测）；
+  - 实施了 `identifyProloguePad()` 跳过 `isLifterHelper` 与 `decideReclaims()` 的 5 条尾声序言补位回收护栏（并保守适配 lifter 常见的仅含 `phi`+`ret` 的 `common.ret` 块形态）。
+
+### 4.2 联合回归与里程碑验收（`b1dc360`，与 `20261209-03` 合流后实测）
+- **单元测试**：`native_stack_pad_slot_test`、`native_register_interface_test`、`native_register_localssa_test`、`native_register_demand_test`、`native_register_summary_test` 全绿通过。
+- **`fortune` 双架构回归**：
+  - `x86_64`：LLVM 22 `llvm-as` + `opt -passes=verify` 通过，`reads=0`；
+  - `i386`：LLVM 22 `llvm-as` + `opt -passes=verify` 通过，`reads=11`（无回退）。
+- **Coreutils `smoke-14`（56 例，`--start-stage stack-frame-rewrite`，总耗时 7.41 s）**：
+  - 运行产物：`/sn640/NotDec-bin2llvm-Bench/runs/20261209-wave1-gcc13-smoke14-b1dc360/`
+  - 56/56 `ok`、56/56 `verify` 通过、`unknown=0`、`abi_undefined=0`、`poison=0`；
+  - 总残留读 `528 → 434`（**-94 / -17.8%**），其中边界读 `100 → 26`（**-74%**），`abi_return` sink `4 → 0`；
+  - 21 个 case 改善、**0 个 case 残留读上升**（最大改善：`Os/ls` `63→43 (-20)`、`Os/dd` `82→71 (-11)`、`O3/ls` `23→13 (-10)`、`O2/md5sum` `10→1 (-9)`）；
+  - 实测 IR 核对：`Os/dd` `FUN_a029`（`write_output`）恢复为干净的 `define internal void @FUN_a029()`，不再向调用者透传虚假 `RCX` 参数/返回槽。
+- **保守留白**：`Os/dd` 的 `FUN_57c9`（`proper_name_lite`）与 `FUN_a0bb`（`copy_with_block`）虽已命中 `PROLOGUE_PAD`，但在 `collectDefs` 中因存在多次内部调用导致 `record.Blocked=true`，按保守护栏未强改，留作后续专项分析。
+

@@ -103,4 +103,29 @@
 
 ## 4. 执行与实测记录
 
-（待独立 `dsh` 会话在副 worktree 执行并经编排者审计合流后补充）
+### 4.1 提交记录
+- **`aff7c52`**（副 worktree `/sn640/NotDec-bin2llvm2` 并行实施，独立 `dsh` 会话 `/tmp/dsh-20261209-03.jsonl`，`exit=0`，`completed`，`rebase main` + `merge --ff-only` 线性合流）：
+  - 修改 `lib/passes/register/NativeRegisterInterfaceRewrite.cpp`（修复 0 参非 void 已知外部原型漏调 `appendObservedExternalReturns`）、`lib/passes/register/RegisterEliminationModel.cpp`（`error`/`error_at_line` 常量非零 `status` 条件 `noreturn` 截断）、`tests/native_register_interface_test.cpp`（2 组正负例单测）、`tests/native_register_localssa_test.cpp`（5 组正负例单测）。
+- **`b1dc360`**（副 worktree 独立聚焦跟进会话 `T2b`，`/tmp/dsh-20261209-03-t2b.jsonl`，`exit=0`，`completed`，`merge --ff-only` 线性合流）：
+  - 首轮 `smoke-14` 验收中审计 `O2/sort` 唯一 `+3` 异常（`56→59`），定位出既有隐藏 bug：`RegisterSummaryCore.cpp:263` 仅凭 `out.EndsInNoReturn` 收集 `noreturn` 出口的 `MayUseEntry` 与 `NoReturn`，漏掉了因 `error(const_nonzero)` / callsite hint 截断成 `unreachable` 的可达块，导致 `badfieldspec`（`FUN_c690`）与 `sort_die`（`FUN_e9f0`）丢失全部形参并退化为 `%RDI.entry.gap_read`/`%RSI.entry.gap_read`；
+  - 修改 `lib/passes/register/RegisterSummaryCore.cpp`（将 `out.Reachable && isa<UnreachableInst>(block.getTerminator())` 纳入 noreturn 出口）并在 `tests/native_register_summary_test.cpp` 新增回归单测。
+
+### 4.2 联合回归与里程碑验收（`b1dc360`）
+- **单元测试**：`native_register_interface_test`、`native_register_localssa_test`、`native_register_demand_test`、`native_register_summary_test`、`native_stack_pad_slot_test` 全部通过。
+- **`fortune` 双架构回归**：`x86_64` verify OK / `reads=0`；`i386` verify OK / `reads=11`（无回退）。
+- **Coreutils `smoke-14` 对比（56 例，`--start-stage stack-frame-rewrite`，总耗时 7.41 s，产物 `/sn640/NotDec-bin2llvm-Bench/runs/20261209-wave1-gcc13-smoke14-b1dc360/`）**：
+
+| Opt | Cases | Verify | Unknown / Poison | 基线 Reads (`a80f8ee`) | 波次 1 Reads (`b1dc360`) | 净变化 |
+|---|---:|---|---:|---:|---:|---:|
+| O0 | 14 | 14/14 | 0 / 0 | 13 | **6** | **-7 (-53.8%)** |
+| O2 | 14 | 14/14 | 0 / 0 | 109 | **89** | **-20 (-18.3%)** |
+| O3 | 14 | 14/14 | 0 / 0 | 109 | **84** | **-25 (-22.9%)** |
+| Os | 14 | 14/14 | 0 / 0 | 297 | **255** | **-42 (-14.1%)** |
+| **合计** | **56** | **56/56** | **0 / 0** | **528** | **434** | **-94 (-17.8%)** |
+
+- **全集无回退**：21 个 case 改善、**0 个 case 上升**；边界读 `100 → 26`（**-74%**），`abi_return` sink `4 → 0`。
+- **真实 IR 语义核对**：
+  - `Os/dd` `main`：`%28 = call i64 @getpagesize()` + `shl/ashr 32` 写入全局 `page_size`，`%RAX.clobber_read` 归零；
+  - `O2/md5sum` `main`：`error(1, ...)` 精准截断为 `unreachable`，`error(0, ...)` 完整保留后续分支，整文件残留读 `10 → 1`（仅剩 `version_etc` 的 `RSP.entry`）；
+  - `O2/sort` `FUN_c690`（`badfieldspec`）：恢复为 `define internal void @FUN_c690(i64 %RDI.arg, i64 %RSI.arg) #3 ... !notdec.register.summary.noreturn`，0 条 `gap_read`。
+
