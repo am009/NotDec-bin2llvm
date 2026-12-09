@@ -1,10 +1,13 @@
-# 20261203-08 hexx64 最终 IR 调用实参缺失问题记录
-
-## 用户原始 Prompt
-
-> 创建一个logs/下的文件，简洁地记录问题，但是不要记录任何分析和解决方法
+# 20261203-08 hexx64 问题记录
 
 ## 问题
+
+1. 4 条 GCC .cold C++ 异常落地块（EH landing pad）（FUN_2975a、FUN_328ec、FUN_34bd2、FUN_3b37e 的 %RSP.entry）：因仅由
+.gcc_except_table 引用而被提升成无调用者、无序言的独立函数，且直接向宿主栈帧写入 store i64 0, [RSP + 56/40/136/72]
+后调用 _Unwind_Resume，保留 %RSP.entry 是语义忠实表达（根本解决需在解码/函数切分阶段把冷落地块归并回宿主函数 CFG）。
+2. FUN_cf5c0:%RDX.entry.gap_read（1 条，i56）：GCC 在 FUN_cf5c0 内部直接对 bool 参数执行 mov r13, rdx; ...; mov [rsp+
+128], r13 写入 1 字节有效值 + 7 字节结构体填充到传给 FUN_ccef0 的逃逸栈结构体（已核查 FUN_ccef0 只读偏移 +32 的
+i8、不读 +33..39）。在不引入跨函数逃逸内存字节级活跃性分析的前提下，保留该 i56 读是保守且语义忠实的结果。
 
 对 `hexx64.so` 最终 IR（`/tmp/m7-hexx-hints-v3.ll`，6,187 个函数，`--semantic-hints` v3，`reads=5`）抽样对照汇编，发现两类调用实参在 IR 中缺失。
 

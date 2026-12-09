@@ -1,0 +1,39 @@
+阅读Arch2.md，认真理解当前代码架构。当前在hexx64.so上依然还有不少寄存器读没有消除掉，找一个具体的例子分析一下吧。当前经常会出现那种透传的情况。好像之前在某个Pass加入了逻辑 LivenessOriginReports 检测这种情况，并尝试找到根源并报出warning。
+1. 看看那部分代码怎么样，是否正确检测出了问题的根源，还是说还不够好用，需要很费劲地找到根因（一般是因为汇编会产生一些冗余的值，但实际上根因是在使用点：那些冗余的值应该因为没有被使用而在后续被消除。而如果有一些错误的使用点真的使用了它，就会导致整个链路被留下来。所以要找那些使用点的根因）。
+2. 找出当前依然存在的问题并看看怎么修复吧。注意不要找什么透传部分的问题，而是找那种根源问题，比如某个汇编特性没考虑到等导致的IR中有原始汇编中不重要或者不存在的寄存器读的语义。
+
+阅读Arch2.md，充分理解代码。当前第二遍NativeRegisterSummary中，两遍liveness分析中，为什么窄化后需要重算facts，重跑 runBottomUp，这个结构似乎不合理？能不能让窄化都确保必须不影响Bottom-up的结果？或者怎么改成迭代式的，而不是整体重算一遍？比如弄成一个worklist的形式，窄化的地方仅更新对应函数的结果，如果函数的结果变化导致了其他函数的结果变化，就把其他函数加入 worklist这样？还是说结果改变了也不需要重算？毕竟我们窄化的是那些冗余的寄存器读，这些冗余的读本身不应该会有太大影响的，比如不会影响到参数和返回值等函数签名的确定。
+
+我觉得主要的架构设计上的问题还是，为什么窄化
+
+认真思考。
+
+阅读Arch2.md，充分理解代码。当前第二遍NativeRegisterSummary中，两遍liveness分析中，有个窄化这个步骤。当前第二遍NativeRegisterSummary中，自底向上和自顶向下的分析主要是为了什么，是不是主要是为寄存器消除，即range SSA服务的？如果是的话，那中间有个窄化这个会改变IR的步骤就不太合理。窄化应该都拆开，拆成有价值的部分，以及没有价值的部分。然后没有价值的部分交由后续的DCE消除。特别是当前存在这个矛盾的点：为什么窄化后需要重算facts，重跑 runBottomUp，这个结构就不合理。
+
+认真思考，我说的对不对
+
+
+---------
+
+
+- 当前IR中还存在一些问题，阅读logs/20261203-08-hexx64-missing-call-arguments.md，讨论一下有什么可以快速修复的点。其次，如果想要支持对虚函数表的解析，和C++异常的解析，该怎么做合适？
+当前IR中还存在一些问题，阅读logs/20261203-08-hexx64-missing-call-arguments.md，讨论一下有什么可以快速修复的点。但是对虚函数表的解析，和C++异常的解析，这种复杂的就先算了。先讨论方案，先不直接改进
+
+分析一下当前的测试流程。之前可能有点乱？我不太记得了。总之有一个Bench2，那边收集了一些二进制。最近用的是fortune 和hexx64.so。
+当前有哪些二进制？我希望整理一下Bench2那边的东西，我记得有coreutils，SPEC CPU 2017（这两个Bench含有不同优化等级的），以及我们的bench2随意收集的一些二进制。首先二进制归类放好，然后搞个文件夹专门测试各种二进制，使得它的效果都还可以。先仅关注coreutils吧。
+
+当前的时间非常紧迫，接下来基于coreutils去进一步测试和修复我们的lifting吧。我记得那边/sn640/NotDec-Exp/Bench2 里面有各种优化等级的coreutils二进制。那边现在太乱了，现在重新创建一个文件夹在/sn640/NotDec-bin2llvm-Bench吧，然后里面的文件夹结构设计得规范一点，一个文件夹专门放二进制，然后另外一个文件夹专门放运行结果，用于跑和调试怎么样？前面规划的部分就可能不需要并行，等后面先跑个初步的结果出来，发现一些问题之后，就可以并行去修复问题
+
+只需要分析问题并规划，不要实际去做，而是将规划的修复步骤分解，写个独立的规划文件到log/下，再交由dsh去执行。阅读DSH-AGENT.md了解dsh的用法。开始每次修复都创建新的单独的log文件。每个任务都最好创建独立的session而不能始终共享session。另外，当前时间比较紧迫，因此需要加快迭代的速度，参考AGENTS.md里面的分级验收和多worktree并行。
+
+---
+
+当前需要规划一下没有并行数量限制的工作流，使得效率进一步拓展。我希望在/sn640/NotDec-bin2llvm-Bench/下有一个PROGRESS.md，然后记录当前现有的benchmark的各个binary的lifting的情况，是否消除了寄存器，且语义准确。这个一定要简洁，因为后面二进制的数量会越来越多。暂时先仅记录寄存器消除的情况吧，就搞成一个markdown表格。
+
+其次，scripts/文件夹下创建一个脚本，比如叫get-worktree.sh，然后创建/sn640/NotDec/external/NotDec-bin2llvm/scripts/worktrees文件夹，它的allocate功能需要输入一个分支名，负责分配新的worktree，依次检查/sn640/NotDec/external/NotDec-bin2llvm/scripts/worktrees/NotDec-bin2llvm1 /sn640/NotDec/external/NotDec-bin2llvm/scripts/worktrees/NotDec-bin2llvm2 /sn640/NotDec/external/NotDec-bin2llvm/scripts/worktrees/NotDec-bin2llvm3 这样依次检查下去，然后找到一个没有LOCK文件的worktree（没有的话，就创建新的worktree），让它重置为主项目main分支的最新commit，然后创建新的分支，然后创建一个LOCK文件，并返回对应路径，此时新的AGENT就可以在里面干活。干活结束，审核且合并到主分支后，使用脚本的free功能，删掉worktree的LOCK文件，表示这个worktree可以被后续再次分配。另外要防止两个脚本实例出现任何竞争问题，通过文件锁要求同时只有一个当前脚本的实例在工作，其他实例需要等待，防止出现并行问题。同步修改AGENTS.md里面对第二个worktree的描述吧，去掉现在的描述，改成新的脚本的使用描述。/sn640/NotDec-bin2llvm2后面就弃用，不要在任何地方说它弃用了，完全不要提及这个路径。
+
+然后工作流上，创建一个workflow文件夹，然后里面分三个文件，负责存放提示词，分别是三个文件，叫Dispatcher.md，Reviewer.md和Worker.md。其中Dispatcher负责基于当前的/sn640/NotDec-bin2llvm-Bench/上存在的问题进行分类，每一类问题创建对应的日志文件到logs/下，只需要描述问题的情况，以及怎么复现即可。它不需要深入调研问题。分类好大量问题后，每一类问题启动对应的Reviewer Agent，它负责理解代码架构，调研问题是怎么回事，该怎么解决，但是具体的执行则基于DSH-AGENT.md的使用，交给dsh去执行。Reviwer只需要分析问题并规划，不要实际去做，而是将规划的修复步骤分解，写到对应的现有的描述问题的日志里，再交由dsh去执行，和dsh交互。Worker.md则是给具体执行的DSH用的，目前先不要Worker.md吧，等后续真的有需求再引入。
+
+把DSH-AGENT.md文件也挪到workflow文件夹里面吧。相关的lock文件等放到.gitignore文件中。
+
+尝试创建一下相关脚本和文件，测试当前的工作流是否合理，测试是否能正常运行。其中，当前会话先作为Dispatcher吧，然后Reviewer我希望使用agy，探索一下无头模式（Headless Mode, agy -p）的使用，模仿DSH-AGENT.md文件，写一个AGY-AGENT.md文件，提供给Dispatcher去参考怎么启动Reviewer（即在Dispatcher.md里面写好启动Reviewer就是阅读AGY-AGENT.md，然后按照规范写提示词，而不是搞脚本包装）。
