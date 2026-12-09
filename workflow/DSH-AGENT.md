@@ -41,7 +41,7 @@
 在连续委派多个工单之前，先做一次只读预检，避免环境/凭据问题浪费规划与等待时间：
 
     command -v dsh && dsh --version
-    timeout 60 env -u LD_PRELOAD \
+    timeout 60 env \
       HTTPS_PROXY=http://10.12.190.56:8010 \
       HTTP_PROXY=http://10.12.190.56:8010 \
       NO_PROXY=127.0.0.1,localhost,::1 \
@@ -130,7 +130,7 @@
 ### 6.2 本机已验证稳定调用模板
 
 ```bash
-env -u LD_PRELOAD \
+env \
   HTTPS_PROXY=http://10.12.190.56:8010 \
   HTTP_PROXY=http://10.12.190.56:8010 \
   NO_PROXY=127.0.0.1,localhost,::1 \
@@ -143,9 +143,7 @@ TASK
 ```
 
 - **默认不加外层 `timeout`**，让工单自然运行到 `completed`（避免在最后编译/验收阶段被误杀）；
-- **必须显式设置上述代理与环境前缀**：
-  - `-u LD_PRELOAD` 避开宿主 `libproxychains.so.4` 引发的 Node TLS `ECONNRESET`；
-  - `HTTPS_PROXY=http://10.12.190.56:8010`、`HTTP_PROXY=http://10.12.190.56:8010`、`NO_PROXY=127.0.0.1,localhost,::1` 一方面覆盖从 `agy` 父进程继承的 `socks5://` 代理（`dsh` 不支持 SOCKS 代理），另一方面满足 `opencodefree / muse-ember-1.1-free` 所需的 HTTP 代理路由；
+- **必须显式设置上述代理环境变量**：`HTTPS_PROXY=http://10.12.190.56:8010`、`HTTP_PROXY=http://10.12.190.56:8010`、`NO_PROXY=127.0.0.1,localhost,::1` 一方面覆盖从 `agy` 父进程继承的 `socks5://` 代理（`dsh` 不支持 SOCKS 代理），另一方面满足 `opencodefree / muse-ember-1.1-free` 所需的 HTTP 代理路由；
 - **模型配置集中管理**：本机 `~/.dsh/profiles/headless/cordis.patch.yml` 已默认配置为 `opencodefree / muse-ember-1.1-free`（使用 `~/.dsh/.env` 中的 `OPENCODEFREE_API_KEY`），调用方无需传 `--patch`（切勿传不兼容的 web profile patch，否则报 `NO_ADAPTER`）。
 
 ## 7. 判读结果
@@ -246,7 +244,6 @@ TASK
 |---|---|---|
 | `command not found: dsh` | PATH 问题 | 停止，报告，不要自行安装 |
 | `dsh: <code>: <message>`，退出 1 | 凭据/配置/参数错误 | 按 code 修环境；不是任务失败 |
-| `dsh: TRANSPORT: ... ECONNRESET` | 宿主 shell 注入了 `LD_PRELOAD=libproxychains.so.4`，导致 Node.js 异步 TLS 建连失败 | 按 §6.2 使用 `env -u LD_PRELOAD HTTPS_PROXY=http://10.12.190.56:8010 HTTP_PROXY=http://10.12.190.56:8010 NO_PROXY=127.0.0.1,localhost,::1 dsh ...` |
 | `dsh: HTTP_PROXY names a SOCKS proxy, which is not supported` | 从 `agy` 等父进程继承了 `socks5://` 代理环境变量 | 按 §6.2 显式覆盖为 `HTTP_PROXY`/`HTTPS_PROXY=http://10.12.190.56:8010`（走 HTTP 代理） |
 | `dsh: NO_ADAPTER: no adapter registered for provider "commandcode"` | `--patch` 指向的 patch（如 web profile）将默认 provider 设为了 headless 未注册的适配器 | 改为配置 `~/.dsh/profiles/headless/cordis.patch.yml` 使用 `opencode-go` 等 headless 已注册 provider，或配置 `DEEPSEEK_API_KEY` 去掉不兼容的 `--patch` |
 | 输出空行，退出 1 | 没有产生任何 assistant 消息 | 检查任务是否为空、模型是否可用 |
