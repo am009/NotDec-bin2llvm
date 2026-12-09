@@ -127,7 +127,7 @@
 ### 6.2 本机已验证稳定调用模板
 
 ```bash
-timeout 1800 env -u LD_PRELOAD -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY \
+env -u LD_PRELOAD -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY \
   dsh --profile headless \
   --permission-mode danger-full-access \
   --approval-policy never \
@@ -136,9 +136,9 @@ timeout 1800 env -u LD_PRELOAD -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY \
 TASK
 ```
 
+- **默认不加外层 `timeout`**，让工单自然运行到 `completed`（避免在最后编译/验收阶段被误杀）；
 - 必须加 `env -u LD_PRELOAD -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY`：一方面避开宿主 `libproxychains.so.4` 引发的 Node TLS `ECONNRESET`，另一方面清除从 `agy` 父进程继承的 `socks5://` 代理变量（`dsh` 不支持 SOCKS 代理）；
-- 本机 `~/.dsh/profiles/headless/cordis.patch.yml` 已默认配置好 `opencode-go`（使用 `~/.dsh/.env` 中的 `OPENCODE_GO_API_KEY`），无需再传 `--patch`（切勿传已切为 `commandcode` 的 web profile patch，否则报 `NO_ADAPTER`）；
-- 轻量单测工单用 `timeout 1200`–`1800` 即可，含 `hexx64` 整包验证的复杂工单用 `timeout 2400`。
+- **模型配置集中管理**：`dsh --profile headless` 的默认供应商与模型由本机 `~/.dsh/profiles/headless/cordis.patch.yml` 的 `agent-default-model` 统一控制（目标切换为 `opencodefree` / `muse-ember-1.1-free`，需在 `~/.dsh/.env` 或环境变量中提供对应 `apiKeyEnv` 如 `OPENCODEFREE_API_KEY`），调用方无需传 `--patch`（切勿传不兼容的 web profile patch，否则报 `NO_ADAPTER`）。
 
 ## 7. 判读结果
 
@@ -201,19 +201,16 @@ TASK
 
 不要在同一个会话上并行发两次；第二个调用会失败。
 
-## 9. 超时与取消
+## 9. 长任务运行与中断处理
 
-- 建议外层加超时：
-  - 普通代码改动 + 增量单测：`timeout 1800`；
-  - 含 C++ 重链接（`notdec-native-llvm` 单次链接 ~40s）+ 大型快照基准（如 `hexx64` 单次 ~100s）或跨 5+ 文件的复杂工单：`timeout 2400`；
-  - 没有 `timeout` 命令的平台用调用方的子进程超时能力。
-- **超时（`exit=124`）后的处理规范**：先确认进程退出，**不要盲目重跑或 `git checkout`**。实战中 `dsh` 常在最后一步验收/等待长命令时撞超时，实际上代码修改、构建与大部分测试已经完成。正确做法：
+- **默认不加外层 `timeout`**，避免 `dsh` 在最后一步重链接或跑基准验收时被强行打断；
+- **手动中断或异常终止后的处理规范**：先确认进程已退出，**不要盲目重跑或 `git checkout`**。实战中 `dsh` 往往已经完成了代码修改、构建与大部分测试。正确做法：
   1. 先查 `git status -s`、`git diff --stat` 和 `tail -n 20 run.jsonl` 判断已做到哪一步；
   2. 若核心改动和构建已就绪，由编排者独立补跑最后一步验证与 `git diff` 审计，通过即可直接验收提交；
   3. 若确有未完成项，再开聚焦跟进工单补齐。
 - 观察后台运行中的 `dsh` 进度时，用单次快照命令查看即可（不要在循环里高频轮询）：
   `tail -n 8 run.jsonl | jq -c '{type, step, tool: (.name // .tool // null)}'`
-- 不要对失败、超时、被取消的运行自动重试；先读 `final.reason` / `error` 再判断。
+- 不要对失败、被取消的运行自动重试；先读 `final.reason` / `error` 再判断。
 
 ## 10. 并发与多 worktree 池并行
 
