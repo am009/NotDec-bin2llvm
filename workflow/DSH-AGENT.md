@@ -129,7 +129,6 @@
 ```bash
 timeout 1800 env -u LD_PRELOAD -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY \
   dsh --profile headless \
-  --patch /home/wjk/.dsh/profiles/headless/cordis.patch.yml \
   --permission-mode danger-full-access \
   --approval-policy never \
   --json - <<'TASK' > /tmp/dsh-task.jsonl 2> /tmp/dsh-task.err
@@ -138,7 +137,7 @@ TASK
 ```
 
 - 必须加 `env -u LD_PRELOAD -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY`：一方面避开宿主 `libproxychains.so.4` 引发的 Node TLS `ECONNRESET`，另一方面清除从 `agy` 父进程继承的 `socks5://` 代理变量（`dsh` 不支持 SOCKS 代理）；
-- 若使用 `headless` profile 默认自带的 `~/.dsh/profiles/headless/cordis.patch.yml`，不需要额外指定 `--patch`；切勿直接复用已切为 `commandcode`（headless 无该适配器）的 web profile patch，否则会报 `NO_ADAPTER`；
+- 本机 `~/.dsh/profiles/headless/cordis.patch.yml` 已默认配置好 `opencode-go`（使用 `~/.dsh/.env` 中的 `OPENCODE_GO_API_KEY`），无需再传 `--patch`（切勿传已切为 `commandcode` 的 web profile patch，否则报 `NO_ADAPTER`）；
 - 轻量单测工单用 `timeout 1200`–`1800` 即可，含 `hexx64` 整包验证的复杂工单用 `timeout 2400`。
 
 ## 7. 判读结果

@@ -74,8 +74,8 @@ Reviewer 不需要向 Dispatcher 汇报任何内容，直接按以下两种情�
      WT="'"$WT"'"
      BRANCH="'"$BRANCH"'"
 
-     if [[ -n "$(git -C "$MAIN_REPO" status --porcelain)" ]]; then
-       echo "main worktree is dirty; aborting fast-forward" >&2
+     if [[ -n "$(git -C "$MAIN_REPO" status --porcelain -- ':!Prompts.md')" ]]; then
+       echo "main worktree has dirty tracked/untracked files; aborting fast-forward" >&2
        exit 2
      fi
 
