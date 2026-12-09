@@ -41,3 +41,5 @@
 Reviewer不需要向Dispatcher汇报任何东西，Dispatcher也不需要汇总。Reviewer在完成工作的时候，分两种情况：
   1. 如果是简单的修复bug，不涉及，则直接尝试合并到主分支：尝试获取主分支的锁文件MERGE-LOCK，如果获取到了，就允许把自己的修改合并进去（必须要使用rebase的方式，线性的修改历史，禁止使用merge。），然后让main分支和主仓库都fast forward过去。合并后释放这个锁文件，并释放worktree。
   2. 如果是涉及了架构的变化，针对Arch2.md中的各个分析阶段，增减了额外的分析步骤，此时不能直接合并，而是在worktrees/messages.md末尾插入一行：说某个log文件需要额外的审批再合并。只需要简洁的一行，有什么细节都在那边logs/下的日志文件里说清楚就行。然后结束任务。不需要考虑worktrees/messages.md的自动处理，还是等我人工把控。没有处理完之前不释放worktree。
+
+Dispatcher不要给Reviewer太多限制，比如当前Dispatcher的问题描述只需要描述就可以，不需要留两个标题，还标注（由 Reviewer补充）。后面的章节安排完全由Reviewer自己控制即可，只需要在提示词里面说清楚继续使用这个log文件，在后面追加即可。
