@@ -8,8 +8,8 @@
 1. 读取基准汇总与进度表，按表象/终结 sink/寄存器 unit/典型模式将问题聚成若干清晰、尽量正交的问题类；
 2. 为每一类独立问题在 `logs/` 下新建一个简洁的问题日志文件（仅记录现象、受影响范围与精确复现方式）；
 3. 先将新建的问题日志提交到 `main`（确保后续分配的每个 worktree 都包含对应日志文件，避免多路冲突）；
-4. 阅读 `workflow/AGY-AGENT.md`，按其中规范直接用 `agy -p`（带指定代理环境变量与 `--dangerously-skip-permissions`）启动各问题对应的 **Reviewer Agent**；
-5. **并发控制**：同时启动的 `agy` Reviewer **最多不超过 4 个**，不要一次拉起太多；超过 4 类问题时，先派发优先级最高的至多 4 个，其余建好日志留待下一批派发。
+4. 阅读 `workflow/AGY-AGENT.md`，按其中规范直接用 `agy -p`（带指定代理环境变量、`--model gemini-4-neon-high` 与 `--dangerously-skip-permissions`，不加外层 `timeout`）启动各问题对应的 **Reviewer Agent**；
+5. **托管后台任务与并发控制**：以**托管后台任务**方式启动每个 `agy -p`（即 `run_command` 直接前台执行让系统自动转后台，不要用 `nohup ... &` 脱离会话），同时运行的 `agy` Reviewer **最多不超过 4 个**；每当任意一个后台 Reviewer 任务退出自动唤醒本会话时，立即检查是否有剩余待派发的问题日志并补位启动，始终保持高效滚动推进。
 
 **你不要做的：**
 - **不要深入调研源码或定位 C++ 底层根因**（那是 Reviewer 的工作）；
@@ -78,10 +78,10 @@ python3 /sn640/NotDec-bin2llvm-Bench/scripts/run_coreutils_bench.py \
 
 1. 先核对新建的所有问题日志清晰准确，将它们提交到主仓库 `main`（例如 `git add logs/... && git commit -m "docs(dispatch): add triage logs for ..."`）；
 2. 阅读 `workflow/AGY-AGENT.md`，先按 §3.1 确认 `agy` 代理与无头模式预检通过；
-3. 选出本批要派发的至多 **4 个** 问题日志，分别为每个问题日志启动一个独立的 `agy -p` 进程（严格携带 `workflow/AGY-AGENT.md` §2 规定的代理环境变量与 `--dangerously-skip-permissions`，输出至各自独立的 `/tmp/agy-reviewer-<topic>.jsonl` 与 `.err`），在提示词中要求 Reviewer：
+3. 选出本批要派发的至多 **4 个** 问题日志，以**托管后台任务**方式（直接运行，不加 `nohup ... &`，不加外层 `timeout`）分别为每个问题日志启动一个独立的 `agy -p` 进程（严格携带 `workflow/AGY-AGENT.md` §2 规定的代理环境变量、`--model gemini-4-neon-high` 与 `--dangerously-skip-permissions`，输出至各自独立的 `/tmp/agy-reviewer-<topic>.jsonl` 与 `.err`），在提示词中要求 Reviewer：
    - 先阅读 `workflow/Reviewer.md`、`AGENTS.md`、`Arch2.md`、`workflow/DSH-AGENT.md`；
    - 接管指定的 `logs/YYYYMMDD-NN-<topic>-plan.md`；
    - 使用 `scripts/get-worktree.sh allocate <branch>` 获取独立 worktree；
    - 规划写入该日志并交由 `dsh` 执行，严格按 `workflow/Reviewer.md` 阶段 D 两种情况自行收尾（纯 bug 修复获取 `worktrees/MERGE-LOCK` 后 rebase + fast-forward 到 `main` 并 `free` worktree；涉及 `Arch2.md` 阶段增减则向 `worktrees/messages.md` 末尾追加一行提示且不释放 worktree）；
    - 无需向 Dispatcher 汇报。
-4. 派发完成后，向用户简要说明本批建档的问题类别、已启动的 Reviewer 列表（日志与输出路径）即可结束，无需阻塞等待或汇总。
+4. 派发完成后结束当前回合，等待任一托管后台任务自然结束触发自动唤醒；唤醒后无需汇总 Reviewer 详情，只需确认还有未派发的问题日志时立即补位启动下一个 Reviewer（保持在线并发 ≤ 4），直到所有已建档问题全部派发完毕。

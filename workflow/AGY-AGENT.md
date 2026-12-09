@@ -77,7 +77,7 @@ PROMPT=$(cat <<'TASK'
 TASK
 )
 
-timeout 3600 env \
+env \
   HTTP_PROXY=socks5://172.19.193.39:7891 \
   HTTPS_PROXY=socks5://172.19.193.39:7891 \
   NO_PROXY=127.0.0.1,localhost,::1 \
@@ -86,7 +86,6 @@ timeout 3600 env \
       --disable-slash-commands \
       --add-dir /sn640/NotDec-bin2llvm-Bench \
       --output-format stream-json \
-      --print-timeout 55m \
       -p "$PROMPT" \
       > /tmp/agy-reviewer-<topic>.jsonl 2> /tmp/agy-reviewer-<topic>.err
 code=$?
@@ -193,15 +192,14 @@ env \
 - 必须等上一次进程完全退出后再续跑，严禁对同一个 `conversation_id` 并发发送请求；
 - 续跑时需重新传入代理环境变量与 `--dangerously-skip-permissions`。
 
-## 9. 超时与取消
+## 9. 长任务运行与中断恢复
 
-- 建议同时设置 `--print-timeout` 与略大的外层 `timeout`：
-  - 轻量只读验证/小修 Reviewer：`--print-timeout 20m` + `timeout 1500`；
-  - 含 `dsh` 多轮迭代与构建的完整 Reviewer：`--print-timeout 55m` + `timeout 3600`；
-- 发生超时（`exit=124`）后**不要盲目重跑**：
+- **默认不加外层 `timeout` 与 `--print-timeout`**（`--print-timeout` 默认 `0s` 即等待回合自然完成），避免包含多轮 `dsh` 迭代与构建验收的 Reviewer 在收尾前被误杀；
+- **Dispatcher 应以托管后台任务方式启动**（通过 `run_command` 直接前台运行上述命令并由工具自动转后台，不要用 `nohup ... &` 脱离进程），这样任一 Reviewer 结束时会自动唤醒 Dispatcher 补位派发下一个任务；
+- 若因网络/API 报错或手动中断提前退出，**不要盲目重开丢弃已有进度**：
   1. 先查 `scripts/get-worktree.sh status` 确认该 Reviewer 分配的 worktree 与分支状态；
   2. 查看对应 `.jsonl` 末尾与 worktree 中的 `git status -s`、`git log -n 3` 以及问题日志，判断是否已完成大部分工作；
-  3. 决定是用 `-r "$CONVERSATION_ID"` 接着收尾，还是直接清理/回收 worktree 另起新会话。
+  3. 优先用 `-r "$CONVERSATION_ID"` 续跑接续原进度收尾，或在确认无需保留时清理/回收 worktree 另起新会话。
 
 ## 10. 并发规范
 
