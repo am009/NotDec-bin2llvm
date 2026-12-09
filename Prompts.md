@@ -37,3 +37,7 @@
 把DSH-AGENT.md文件也挪到workflow文件夹里面吧。相关的lock文件等放到.gitignore文件中。
 
 尝试创建一下相关脚本和文件，测试当前的工作流是否合理，测试是否能正常运行。其中，当前会话先作为Dispatcher吧，然后Reviewer我希望使用agy，探索一下无头模式（Headless Mode, agy -p）的使用，模仿DSH-AGENT.md文件，写一个AGY-AGENT.md文件，提供给Dispatcher去参考怎么启动Reviewer（即在Dispatcher.md里面写好启动Reviewer就是阅读AGY-AGENT.md，然后按照规范写提示词，而不是搞脚本包装）。
+
+Reviewer不需要向Dispatcher汇报任何东西，Dispatcher也不需要汇总。Reviewer在完成工作的时候，分两种情况：
+  1. 如果是简单的修复bug，不涉及，则直接尝试合并到主分支：尝试获取主分支的锁文件MERGE-LOCK，如果获取到了，就允许把自己的修改合并进去（必须要使用rebase的方式，线性的修改历史，禁止使用merge。），然后让main分支和主仓库都fast forward过去。合并后释放这个锁文件，并释放worktree。
+  2. 如果是涉及了架构的变化，针对Arch2.md中的各个分析阶段，增减了额外的分析步骤，此时不能直接合并，而是在worktrees/messages.md末尾插入一行：说某个log文件需要额外的审批再合并。只需要简洁的一行，有什么细节都在那边logs/下的日志文件里说清楚就行。然后结束任务。不需要考虑worktrees/messages.md的自动处理，还是等我人工把控。没有处理完之前不释放worktree。
