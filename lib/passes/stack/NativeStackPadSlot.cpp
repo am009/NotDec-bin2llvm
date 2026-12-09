@@ -6,8 +6,10 @@
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 
 #include "notdec-bin2llvm/abi/NativeAbi.h"
+#include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
 #include "notdec-bin2llvm/passes/stack/NativeStackAddress.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
@@ -23,6 +25,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -754,6 +757,7 @@ public:
     collectReclaimCandidates();
     identifyCallsitePads();
     identifyProloguePad();
+    identifyClobberedCallsitePads();
     Summary.PadPushesFound += CallsitePadPushes.size();
     decideReclaims();
     applyPairFixpoint();
@@ -1292,6 +1296,880 @@ private:
                              : "")
                      << (defs.BlockedByCall ? " blocked" : "")
                      << "\n";
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 纯外部调用 clobber 的调用点补位 push
+  //
+  // 动态 alloca / 外部变参调用之后，lifter 可能把调用点的 8 字节补位写成
+  // `push %caller_saved`。这个寄存器的值在到达 push 之前已经被标准外部调用
+  // 破坏，push 写进补位槽的是 don't-care 值；只要该槽在调用后的回收路径上
+  // 没有真实读者，就可以只删 store，保留 `@RSP -= 8`。
+  // -------------------------------------------------------------------------
+
+  using ValueDeltaMap = llvm::DenseMap<const llvm::Value *, int64_t>;
+
+  static std::optional<int64_t> deltaOf(const ValueDeltaMap &deltas,
+                                        const llvm::Value *value) {
+    if (value == nullptr) {
+      return std::nullopt;
+    }
+    auto found = deltas.find(value);
+    if (found == deltas.end()) {
+      return std::nullopt;
+    }
+    return found->second;
+  }
+
+  // 块内 SP 偏移跟踪：只处理 load @RSP / 常量 add/sub 的线性链。
+  static std::optional<int64_t>
+  constantAddSubDelta(const ValueDeltaMap &deltas,
+                      const llvm::Instruction &inst) {
+    auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    if (binary == nullptr || !binary->getType()->isIntegerTy(64)) {
+      return std::nullopt;
+    }
+    auto *lhsConstant = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
+    auto *rhsConstant = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+    switch (binary->getOpcode()) {
+    case llvm::Instruction::Add:
+      if (rhsConstant != nullptr) {
+        if (std::optional<int64_t> base =
+                deltaOf(deltas, binary->getOperand(0))) {
+          return *base + rhsConstant->getSExtValue();
+        }
+      }
+      if (lhsConstant != nullptr) {
+        if (std::optional<int64_t> base =
+                deltaOf(deltas, binary->getOperand(1))) {
+          return *base + lhsConstant->getSExtValue();
+        }
+      }
+      break;
+    case llvm::Instruction::Sub:
+      if (rhsConstant != nullptr) {
+        if (std::optional<int64_t> base =
+                deltaOf(deltas, binary->getOperand(0))) {
+          return *base - rhsConstant->getSExtValue();
+        }
+      }
+      break;
+    default:
+      break;
+    }
+    return std::nullopt;
+  }
+
+  static std::optional<int64_t>
+  pointerDelta(const ValueDeltaMap &deltas, const llvm::Value *pointer) {
+    auto *integer = llvm::dyn_cast_or_null<llvm::IntToPtrInst>(pointer);
+    if (integer == nullptr) {
+      return std::nullopt;
+    }
+    return deltaOf(deltas, integer->getOperand(0));
+  }
+
+  uint64_t storeSizeOf(llvm::Type *type) const {
+    return Layout.getTypeStoreSize(type).getFixedValue();
+  }
+
+  // 局部偏移以 candidate push 之前的 SP 为 0；补位槽是 [-8, 0)。
+  static bool overlapsPadSlot(int64_t offset, uint64_t size) {
+    __int128 low = static_cast<__int128>(offset);
+    __int128 high = low + static_cast<__int128>(size);
+    return low < 0 && high > -8;
+  }
+
+  bool isStackPointerValue(const llvm::Value *value) const {
+    return isRegisterGlobal(value) && registerNameOf(value) == SPName;
+  }
+
+  static bool isNonStandardAbiStub(llvm::StringRef name) {
+    return name == "__tls_get_addr" ||
+           name.starts_with("_dl_runtime_resolve") || name == "__fentry__" ||
+           name == "mcount" || name == "_mcount" ||
+           name == "__cyg_profile_func_enter" ||
+           name == "__cyg_profile_func_exit" || name == "__morestack";
+  }
+
+  static bool isStandardExternalClobber(const llvm::CallBase &call) {
+    const llvm::Function *callee = call.getCalledFunction();
+    if (callee == nullptr || !callee->isDeclaration()) {
+      return false;
+    }
+    return !isNonStandardAbiStub(callee->getName());
+  }
+
+  bool isPartialWriteToRegister(const llvm::CallBase &call,
+                                llvm::StringRef registerName) const {
+    const llvm::Function *callee = call.getCalledFunction();
+    if (callee == nullptr || call.arg_empty() ||
+        !callee->getName().starts_with("notdec.partial_write.")) {
+      return false;
+    }
+    return isRegisterGlobal(call.getArgOperand(0)) &&
+           registerNameOf(call.getArgOperand(0)) == registerName;
+  }
+
+  bool instructionWritesRegister(const llvm::Instruction &inst,
+                                 llvm::StringRef registerName) const {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      return isRegisterGlobal(store->getPointerOperand()) &&
+             registerNameOf(store->getPointerOperand()) == registerName;
+    }
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    return call != nullptr && isPartialWriteToRegister(*call, registerName);
+  }
+
+  bool isClobberEligibleRegister(llvm::StringRef name) const {
+    if (name.empty() || name == SPName ||
+        CalleeSaved.count(name.str()) != 0) {
+      return false;
+    }
+    bool callerSaved = false;
+    for (llvm::StringRef candidate :
+         {"RDI", "RSI", "RCX", "R8", "R9", "R10", "R11"}) {
+      if (name == candidate) {
+        callerSaved = true;
+        break;
+      }
+    }
+    if (!callerSaved) {
+      return false;
+    }
+    for (const NativeAbiParamEntry &output : Abi.Outputs) {
+      if (output.Storage.Kind == NativeAbiStorageKind::Register &&
+          output.Storage.Name == name) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // 从 load @REG 反向做有界 CFG 搜索：每条路径必须停在标准外部声明调用上，
+  // 不能经过该寄存器的任何写、内部/间接调用或函数入口。
+  bool hasPureExternalClobber(llvm::LoadInst &load,
+                              llvm::StringRef registerName) {
+    struct WorkItem {
+      llvm::BasicBlock *Block = nullptr;
+      llvm::Instruction *Stop = nullptr;
+      bool FullBlock = false;
+    };
+    std::vector<WorkItem> work;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
+    work.push_back({load.getParent(), load.getPrevNode(), false});
+    constexpr size_t MaxBlocks = 128;
+    constexpr size_t MaxInstructions = 32768;
+    size_t scanned = 0;
+    bool sawClobber = false;
+    while (!work.empty()) {
+      WorkItem item = work.back();
+      work.pop_back();
+      if (item.Block == nullptr) {
+        return false;
+      }
+      // startBlock 的前缀扫描不能登记 visited：循环回边必须再从 terminator
+      // 完整扫一遍，才能看到 load 之后后缀里的写/调用。
+      if (item.FullBlock) {
+        if (!visited.insert(item.Block).second) {
+          continue;
+        }
+        if (visited.size() > MaxBlocks) {
+          return false;
+        }
+      }
+      llvm::Instruction *inst =
+          item.FullBlock ? item.Block->getTerminator() : item.Stop;
+      bool stopped = false;
+      for (; inst != nullptr; inst = inst->getPrevNode()) {
+        if (++scanned > MaxInstructions) {
+          return false;
+        }
+        if (instructionWritesRegister(*inst, registerName)) {
+          return false;
+        }
+        auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
+        if (call == nullptr || isLifterHelper(*call)) {
+          continue;
+        }
+        if (!isStandardExternalClobber(*call)) {
+          return false;
+        }
+        sawClobber = true;
+        stopped = true;
+        break;
+      }
+      if (stopped) {
+        continue;
+      }
+      if (llvm::pred_empty(item.Block)) {
+        return false;
+      }
+      for (llvm::BasicBlock *predecessor : llvm::predecessors(item.Block)) {
+        work.push_back({predecessor, nullptr, true});
+      }
+    }
+    return sawClobber;
+  }
+
+  // 前向 outgoing 区检查。deltas 的锚点已平移到 candidate push 之前的 SP。
+  bool validateForwardLayout(
+      llvm::StoreInst &padStore, ValueDeltaMap &deltas,
+      llvm::SmallPtrSetImpl<llvm::LoadInst *> &verifiedReclaims) {
+    constexpr size_t MaxForwardBlocks = 16;
+    constexpr size_t MaxForwardInsts = 512;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 16> active;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 16> done;
+    llvm::DenseMap<llvm::BasicBlock *, int64_t> entryDeltas;
+    size_t blocks = 0;
+    size_t instructions = 0;
+    llvm::BasicBlock *startBlock = padStore.getParent();
+    llvm::Instruction *startInst = padStore.getNextNode();
+
+    std::function<bool(llvm::BasicBlock *, int64_t)> visit =
+        [&](llvm::BasicBlock *block, int64_t entryDelta) -> bool {
+      if (block == nullptr || active.count(block) != 0) {
+        return false;
+      }
+      if (done.count(block) != 0) {
+        auto found = entryDeltas.find(block);
+        return found != entryDeltas.end() && found->second == entryDelta;
+      }
+      if (++blocks > MaxForwardBlocks) {
+        return false;
+      }
+      active.insert(block);
+      entryDeltas[block] = entryDelta;
+      int64_t currentDelta = entryDelta;
+      llvm::Instruction *inst =
+          block == startBlock ? startInst : &block->front();
+      for (; inst != nullptr; inst = inst->getNextNode()) {
+        if (++instructions > MaxForwardInsts) {
+          active.erase(block);
+          return false;
+        }
+        if (!outgoingOperandsAreContained(*inst, deltas)) {
+          active.erase(block);
+          return false;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
+          if (isStackPointerValue(load->getPointerOperand())) {
+            if (load->getType()->isIntegerTy(64)) {
+              deltas[load] = currentDelta;
+            }
+            continue;
+          }
+          std::optional<int64_t> offset =
+              pointerDelta(deltas, load->getPointerOperand());
+          if (offset &&
+              overlapsPadSlot(*offset, storeSizeOf(load->getType()))) {
+            active.erase(block);
+            return false;
+          }
+          continue;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+          if (isStackPointerValue(store->getPointerOperand())) {
+            std::optional<int64_t> next =
+                deltaOf(deltas, store->getValueOperand());
+            if (!next) {
+              active.erase(block);
+              return false;
+            }
+            currentDelta = *next;
+            if (currentDelta >= 0) {
+              active.erase(block);
+              return false;
+            }
+            continue;
+          }
+          std::optional<int64_t> offset =
+              pointerDelta(deltas, store->getPointerOperand());
+          if (offset && overlapsPadSlot(
+                            *offset, storeSizeOf(
+                                         store->getValueOperand()->getType()))) {
+            active.erase(block);
+            return false;
+          }
+          continue;
+        }
+        if (std::optional<int64_t> next =
+                constantAddSubDelta(deltas, *inst)) {
+          deltas[inst] = *next;
+        }
+        auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
+        if (call != nullptr) {
+          if (isLifterHelper(*call)) {
+            continue;
+          }
+          if (currentDelta > -16 || (-currentDelta) % 16 != 0) {
+            active.erase(block);
+            return false;
+          }
+          llvm::Function *callee = call->getCalledFunction();
+          if (callee != nullptr && !callee->isDeclaration()) {
+            auto found = CalleeInfo.find(callee);
+            if (found != CalleeInfo.end()) {
+              const CalleeStackInfo &info = found->second;
+              if (info.Known && !info.Variadic && !info.Escaped &&
+                  !info.Incomplete &&
+                  info.Bytes !=
+                      static_cast<uint64_t>(-currentDelta - 8)) {
+                active.erase(block);
+                return false;
+              }
+            }
+          }
+          if (!verifyReclaim(*call, currentDelta, deltas,
+                             verifiedReclaims)) {
+            active.erase(block);
+            return false;
+          }
+          active.erase(block);
+          done.insert(block);
+          return true;
+        }
+        if (llvm::isa<llvm::ReturnInst>(inst) ||
+            llvm::isa<llvm::UnreachableInst>(inst)) {
+          active.erase(block);
+          return false;
+        }
+        if (inst->isTerminator()) {
+          if (inst->getNumSuccessors() == 0) {
+            active.erase(block);
+            return false;
+          }
+          for (unsigned successor = 0;
+               successor < inst->getNumSuccessors(); ++successor) {
+            if (!visit(inst->getSuccessor(successor), currentDelta)) {
+              active.erase(block);
+              return false;
+            }
+          }
+          active.erase(block);
+          done.insert(block);
+          return true;
+        }
+      }
+      active.erase(block);
+      return false;
+    };
+    return visit(startBlock, -8);
+  }
+
+  // 调用后栈回收：只允许常量 @RSP 调整和 pop 序列，最多穿透 2 跳无条件分支。
+  bool verifyReclaim(llvm::CallBase &call, int64_t callDelta,
+                     ValueDeltaMap &deltas,
+                     llvm::SmallPtrSetImpl<llvm::LoadInst *> &verified) {
+    constexpr size_t MaxReclaimInsts = 512;
+    llvm::BasicBlock *block = call.getParent();
+    llvm::Instruction *inst = call.getNextNode();
+    int64_t delta = callDelta;
+    unsigned branchHops = 0;
+    size_t scanned = 0;
+    while (true) {
+      if (inst == nullptr) {
+        return false;
+      }
+      bool followedBranch = false;
+      for (; inst != nullptr; inst = inst->getNextNode()) {
+        if (++scanned > MaxReclaimInsts) {
+          return false;
+        }
+        if (auto *otherCall = llvm::dyn_cast<llvm::CallBase>(inst)) {
+          if (!isLifterHelper(*otherCall)) {
+            return false;
+          }
+          continue;
+        }
+        if (llvm::isa<llvm::ReturnInst>(inst)) {
+          return false;
+        }
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
+          if (isStackPointerValue(load->getPointerOperand())) {
+            if (load->getType()->isIntegerTy(64)) {
+              deltas[load] = delta;
+            }
+            continue;
+          }
+          std::optional<int64_t> offset =
+              pointerDelta(deltas, load->getPointerOperand());
+          if (offset &&
+              overlapsPadSlot(*offset, storeSizeOf(load->getType()))) {
+            if (*offset != -8 || storeSizeOf(load->getType()) != 8 ||
+                !isDeadPadReclaim(*load, verified)) {
+              return false;
+            }
+          }
+          continue;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+          if (isStackPointerValue(store->getPointerOperand())) {
+            std::optional<int64_t> next =
+                deltaOf(deltas, store->getValueOperand());
+            if (!next) {
+              return false;
+            }
+            delta = *next;
+            if (delta > 0) {
+              return false;
+            }
+            if (delta == 0) {
+              return true;
+            }
+            continue;
+          }
+          continue;
+        }
+        if (std::optional<int64_t> next =
+                constantAddSubDelta(deltas, *inst)) {
+          deltas[inst] = *next;
+        }
+        if (inst->isTerminator()) {
+          auto *branch = llvm::dyn_cast<llvm::BranchInst>(inst);
+          if (branch == nullptr || branch->isConditional() ||
+              ++branchHops > 2) {
+            return false;
+          }
+          block = branch->getSuccessor(0);
+          if (block == nullptr) {
+            return false;
+          }
+          inst = &block->front();
+          followedBranch = true;
+          break;
+        }
+      }
+      if (!followedBranch) {
+        return false;
+      }
+    }
+  }
+
+  bool isDeadPadReclaim(
+      llvm::LoadInst &load,
+      llvm::SmallPtrSetImpl<llvm::LoadInst *> &verified) {
+    if (load.isVolatile() || load.isAtomic() || !load.hasOneUse() ||
+        !load.getType()->isIntegerTy(64)) {
+      return false;
+    }
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(*load.user_begin());
+    if (store == nullptr || store->getValueOperand() != &load ||
+        store->getParent() != load.getParent()) {
+      return false;
+    }
+    bool storeFollows = false;
+    for (llvm::Instruction *inst = load.getNextNode(); inst != nullptr;
+         inst = inst->getNextNode()) {
+      if (inst == store) {
+        storeFollows = true;
+        break;
+      }
+      if (inst->isTerminator()) {
+        break;
+      }
+    }
+    if (!storeFollows || !isRegisterGlobal(store->getPointerOperand())) {
+      return false;
+    }
+    std::string popRegister = registerNameOf(store->getPointerOperand());
+    if (popRegister.empty() || popRegister == SPName ||
+        CalleeSaved.count(popRegister) != 0) {
+      return false;
+    }
+    if (!isRegisterDeadAfter(*store, popRegister)) {
+      return false;
+    }
+    verified.insert(&load);
+    return true;
+  }
+
+  bool registerRead(const llvm::Instruction &inst,
+                    llvm::StringRef registerName) const {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      return isRegisterGlobal(load->getPointerOperand()) &&
+             registerNameOf(load->getPointerOperand()) == registerName;
+    }
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr) {
+      return false;
+    }
+    const llvm::Function *callee = call->getCalledFunction();
+    if (callee == nullptr || call->arg_empty() ||
+        !callee->getName().starts_with("notdec.partial_read.")) {
+      return false;
+    }
+    return isRegisterGlobal(call->getArgOperand(0)) &&
+           registerNameOf(call->getArgOperand(0)) == registerName;
+  }
+
+  bool registerFullyOverwritten(const llvm::Instruction &inst,
+                                llvm::StringRef registerName,
+                                uint64_t fullWidth) const {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr || !isRegisterGlobal(store->getPointerOperand()) ||
+        registerNameOf(store->getPointerOperand()) != registerName) {
+      return false;
+    }
+    return storeSizeOf(store->getValueOperand()->getType()) >= fullWidth;
+  }
+
+  // 标准外部调用是否会在不读取 registerName 的前提下把它 clobber 掉。
+  // 未知原型、变参调用、非默认调用约定都按“可能读”保守处理。
+  bool externalCallClobbersWithoutReading(const llvm::CallBase &call,
+                                          llvm::StringRef registerName) const {
+    if (!isStandardExternalClobber(call)) {
+      return false;
+    }
+    if (registerName == "R10" || registerName == "R11") {
+      return true;
+    }
+    const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
+        defaultNativeExternalPrototypes(), call.getCalledFunction()->getName());
+    if (proto == nullptr || proto->VarArg || !proto->ParamSlots.empty() ||
+        !proto->CallingConvention.empty()) {
+      return false;
+    }
+    if (registerName == "RAX") {
+      return true;
+    }
+    int argIndex = gpArgIndex(registerName);
+    return argIndex >= 0 &&
+           proto->FixedArgs <= static_cast<unsigned>(argIndex);
+  }
+
+  // pop 出来的值在后续所有前向路径上是否在第一次被读之前就被全宽覆写、被
+  // 不读它的标准外部调用 clobber，或到达 ret。内部/间接调用、循环保守拒绝。
+  bool isRegisterDeadAfter(llvm::StoreInst &popStore,
+                           llvm::StringRef registerName) {
+    constexpr size_t MaxDeadBlocks = 64;
+    constexpr size_t MaxDeadInsts = 4096;
+    const uint64_t fullWidth =
+        storeSizeOf(popStore.getValueOperand()->getType());
+    llvm::SmallPtrSet<llvm::BasicBlock *, 16> active;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 16> done;
+    size_t blocks = 0;
+    size_t scanned = 0;
+    std::function<bool(llvm::BasicBlock *, llvm::Instruction *)> visit =
+        [&](llvm::BasicBlock *block, llvm::Instruction *inst) -> bool {
+      if (block == nullptr || active.count(block) != 0) {
+        return false;
+      }
+      if (done.count(block) != 0) {
+        return true;
+      }
+      if (++blocks > MaxDeadBlocks) {
+        return false;
+      }
+      active.insert(block);
+      for (; inst != nullptr; inst = inst->getNextNode()) {
+        if (++scanned > MaxDeadInsts) {
+          active.erase(block);
+          return false;
+        }
+        if (registerFullyOverwritten(*inst, registerName, fullWidth)) {
+          active.erase(block);
+          done.insert(block);
+          return true;
+        }
+        if (registerRead(*inst, registerName)) {
+          active.erase(block);
+          return false;
+        }
+        auto *call = llvm::dyn_cast<llvm::CallBase>(inst);
+        if (call != nullptr && !isLifterHelper(*call)) {
+          bool clobbered =
+              externalCallClobbersWithoutReading(*call, registerName);
+          active.erase(block);
+          if (clobbered) {
+            done.insert(block);
+          }
+          return clobbered;
+        }
+        if (llvm::isa<llvm::ReturnInst>(inst)) {
+          active.erase(block);
+          if (!isClobberEligibleRegister(registerName)) {
+            return false;
+          }
+          done.insert(block);
+          return true;
+        }
+        if (inst->isTerminator()) {
+          if (inst->getNumSuccessors() == 0) {
+            active.erase(block);
+            return false;
+          }
+          for (unsigned successor = 0;
+               successor < inst->getNumSuccessors(); ++successor) {
+            llvm::BasicBlock *next = inst->getSuccessor(successor);
+            if (!visit(next, &next->front())) {
+              active.erase(block);
+              return false;
+            }
+          }
+          active.erase(block);
+          done.insert(block);
+          return true;
+        }
+      }
+      active.erase(block);
+      return false;
+    };
+    return visit(popStore.getParent(), popStore.getNextNode());
+  }
+
+  bool intToPtrOnlyMemoryPointer(const llvm::IntToPtrInst &integer) const {
+    for (const llvm::User *user : integer.users()) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+        if (load->getPointerOperand() != &integer) {
+          return false;
+        }
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (store->getPointerOperand() != &integer) {
+          return false;
+        }
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  bool outgoingUseAllowed(const llvm::Instruction &inst, unsigned operandIndex,
+                          const llvm::Value *operand,
+                          const ValueDeltaMap &deltas) const {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (operandIndex == llvm::StoreInst::getPointerOperandIndex()) {
+        return false;
+      }
+      // outgoing 区里的值只能写回 @RSP；写到别的内存就是把地址/值存出去。
+      return isStackPointerValue(store->getPointerOperand());
+    }
+    if (llvm::isa<llvm::LoadInst>(inst)) {
+      return false;
+    }
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      switch (binary->getOpcode()) {
+      case llvm::Instruction::Add:
+        return llvm::isa<llvm::ConstantInt>(
+            binary->getOperand(1 - operandIndex));
+      case llvm::Instruction::Sub:
+        return operandIndex == 0 &&
+               llvm::isa<llvm::ConstantInt>(binary->getOperand(1));
+      case llvm::Instruction::LShr: {
+        if (operandIndex != 0) {
+          return false;
+        }
+        auto *amount =
+            llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+        return amount != nullptr && amount->getZExtValue() >= 56;
+      }
+      case llvm::Instruction::And: {
+        auto *mask = llvm::dyn_cast<llvm::ConstantInt>(
+            binary->getOperand(1 - operandIndex));
+        return mask != nullptr && mask->getZExtValue() <= 0xff;
+      }
+      default:
+        return false;
+      }
+    }
+    if (llvm::isa<llvm::ICmpInst>(inst)) {
+      return true;
+    }
+    if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(&inst)) {
+      return trunc->getType()->getIntegerBitWidth() <= 8;
+    }
+    if (auto *integer = llvm::dyn_cast<llvm::IntToPtrInst>(&inst)) {
+      return intToPtrOnlyMemoryPointer(*integer);
+    }
+    (void)operand;
+    (void)deltas;
+    return false;
+  }
+
+  bool outgoingOperandsAreContained(const llvm::Instruction &inst,
+                                    const ValueDeltaMap &deltas) const {
+    for (unsigned index = 0; index < inst.getNumOperands(); ++index) {
+      std::optional<int64_t> delta = deltaOf(deltas, inst.getOperand(index));
+      if (!delta || *delta >= 0) {
+        continue;
+      }
+      if (!outgoingUseAllowed(inst, index, inst.getOperand(index), deltas)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool slotHasOnlyVerifiedReaders(
+      llvm::StoreInst &padStore,
+      const llvm::SmallPtrSetImpl<llvm::LoadInst *> &verified) {
+    std::optional<NativeStackAddress> sp =
+        Addresses.stackPointerBefore(padStore);
+    if (!sp) {
+      return true;
+    }
+    auto found = LoadsBySlot.find(slotKey(*sp));
+    if (found == LoadsBySlot.end()) {
+      return true;
+    }
+    for (llvm::LoadInst *load : found->second) {
+      if (verified.count(load) == 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void maybeIdentifyClobberedPush(
+      llvm::StoreInst &store, const ValueDeltaMap &deltas,
+      int64_t currentDelta, llvm::StoreInst *lastSPStore,
+      std::optional<int64_t> lastSPStep, bool lastSPStoreCanPad) {
+    if (PadPushSet.count(&store) != 0 ||
+        CallsitePadPushes.count(&store) != 0 ||
+        &store == ProloguePadPush) {
+      return;
+    }
+    if (store.isVolatile() || store.isAtomic() ||
+        storeSizeOf(store.getValueOperand()->getType()) != 8) {
+      return;
+    }
+    auto *integer =
+        llvm::dyn_cast<llvm::IntToPtrInst>(store.getPointerOperand());
+    if (integer == nullptr || !intToPtrOnlyMemoryPointer(*integer)) {
+      return;
+    }
+    std::optional<int64_t> addressDelta =
+        deltaOf(deltas, integer->getOperand(0));
+    if (!addressDelta || *addressDelta != currentDelta ||
+        lastSPStore == nullptr || !lastSPStoreCanPad || !lastSPStep ||
+        *lastSPStep != -8) {
+      return;
+    }
+    auto *value = llvm::dyn_cast<llvm::LoadInst>(store.getValueOperand());
+    if (value == nullptr || value->getParent() != store.getParent() ||
+        value->isVolatile() || value->isAtomic() ||
+        !value->getType()->isIntegerTy(64) ||
+        !isRegisterGlobal(value->getPointerOperand())) {
+      return;
+    }
+    std::string registerName = registerNameOf(value->getPointerOperand());
+    if (!isClobberEligibleRegister(registerName) || !value->hasOneUse() ||
+        *value->user_begin() != &store) {
+      return;
+    }
+    bool foundValue = false;
+    for (llvm::Instruction *inst = &store; inst != nullptr;
+         inst = inst->getPrevNode()) {
+      if (inst == value) {
+        foundValue = true;
+        break;
+      }
+      if (instructionWritesRegister(*inst, registerName)) {
+        return;
+      }
+    }
+    if (!foundValue) {
+      return;
+    }
+    if (!hasPureExternalClobber(*value, registerName)) {
+      return;
+    }
+
+    // 平移到 pre-push delta == 0，补位槽与 padStore 后的 @RSP 都是 -8。
+    int64_t prePushDelta = currentDelta + 8;
+    ValueDeltaMap shifted;
+    for (const auto &entry : deltas) {
+      shifted[entry.first] = entry.second - prePushDelta;
+    }
+    llvm::SmallPtrSet<llvm::LoadInst *, 8> verifiedReclaims;
+    if (!validateForwardLayout(store, shifted, verifiedReclaims) ||
+        !slotHasOnlyVerifiedReaders(store, verifiedReclaims)) {
+      return;
+    }
+    PendingClobberedPushes.push_back(&store);
+    ++Summary.ClobberedPadPushesFound;
+    if (TraceFunction == F.getName()) {
+      llvm::errs() << "CLOBBER_PAD fn=" << F.getName()
+                   << " reg=" << registerName
+                   << " bb=" << store.getParent()->getName()
+                   << " pre_delta=" << prePushDelta << "\n";
+    }
+  }
+
+  void identifyClobberedCallsitePads() {
+    for (llvm::BasicBlock &block : F) {
+      ValueDeltaMap deltas;
+      std::optional<int64_t> currentDelta;
+      llvm::StoreInst *lastSPStore = nullptr;
+      std::optional<int64_t> lastSPStep;
+      bool lastSPStoreCanPad = false;
+      for (llvm::Instruction &inst : block) {
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          if (isStackPointerValue(load->getPointerOperand()) &&
+              load->getType()->isIntegerTy(64)) {
+            if (!currentDelta) {
+              deltas.clear();
+              currentDelta = 0;
+            }
+            deltas[load] = *currentDelta;
+          }
+          continue;
+        }
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          if (isStackPointerValue(store->getPointerOperand())) {
+            if (store->isVolatile() || store->isAtomic()) {
+              deltas.clear();
+              currentDelta.reset();
+              lastSPStore = nullptr;
+              lastSPStep.reset();
+              lastSPStoreCanPad = false;
+              continue;
+            }
+            std::optional<int64_t> next =
+                deltaOf(deltas, store->getValueOperand());
+            if (!next) {
+              // 动态 `sub %rax, %rsp` 等：重置局部纪元，后续新的
+              // `load @RSP` 重新从 0 开始跟踪。
+              deltas.clear();
+              currentDelta.reset();
+              lastSPStore = nullptr;
+              lastSPStep.reset();
+              lastSPStoreCanPad = false;
+              continue;
+            }
+            std::optional<int64_t> step;
+            if (currentDelta) {
+              step = *next - *currentDelta;
+            }
+            currentDelta = *next;
+            lastSPStore = store;
+            lastSPStep = step;
+            lastSPStoreCanPad = true;
+            continue;
+          }
+          if (currentDelta) {
+            maybeIdentifyClobberedPush(*store, deltas, *currentDelta,
+                                       lastSPStore, lastSPStep,
+                                       lastSPStoreCanPad);
+          }
+          continue;
+        }
+        if (std::optional<int64_t> next =
+                constantAddSubDelta(deltas, inst)) {
+          deltas[&inst] = *next;
+          continue;
+        }
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call != nullptr && !isLifterHelper(*call)) {
+          // push 的 SP 写和值 store 之间出现真实调用时，不能把这个 push
+          // 当成紧邻的补位形态。
+          lastSPStoreCanPad = false;
+        }
       }
     }
   }
@@ -1908,6 +2786,17 @@ private:
       llvm::RecursivelyDeleteTriviallyDeadInstructions(value);
       llvm::RecursivelyDeleteTriviallyDeadInstructions(pointer);
     }
+    for (llvm::StoreInst *store : PendingClobberedPushes) {
+      if (!applied.insert(store).second || store->getParent() == nullptr) {
+        continue;
+      }
+      llvm::Value *value = store->getValueOperand();
+      llvm::Value *pointer = store->getPointerOperand();
+      store->eraseFromParent();
+      ++Summary.ClobberedPadPushesRewritten;
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(value);
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(pointer);
+    }
     for (PopRecord &record : PendingReclaims) {
       if (!record.Rewrite) {
         continue;
@@ -1957,6 +2846,7 @@ private:
   llvm::StoreInst *ProloguePadPush = nullptr;
   std::vector<llvm::StoreInst *> PendingCallsitePushes;
   std::vector<llvm::StoreInst *> PendingProloguePushes;
+  std::vector<llvm::StoreInst *> PendingClobberedPushes;
   std::vector<PopRecord> PendingReclaims;
 };
 
@@ -2066,6 +2956,7 @@ runNativeStackPadSlotPhase(llvm::Module &module,
     }
     ++summary.FunctionsSeen;
     uint64_t before = summary.PadPushesRewritten + summary.ProloguePadsRewritten +
+                      summary.ClobberedPadPushesRewritten +
                       summary.ReclaimLoadsRewritten;
     FunctionProcessor processor(function, stackPointer,
                                 abi->StackPointerRegister, *abi, calleeInfo,
@@ -2073,6 +2964,7 @@ runNativeStackPadSlotPhase(llvm::Module &module,
     processor.setCalleeSaved(calleeSaved);
     processor.run();
     uint64_t after = summary.PadPushesRewritten + summary.ProloguePadsRewritten +
+                     summary.ClobberedPadPushesRewritten +
                      summary.ReclaimLoadsRewritten;
     if (after != before) {
       ++summary.FunctionsWithPads;
@@ -2098,6 +2990,8 @@ void printNativeStackPadSlotSummary(const NativeStackPadSlotSummary &summary,
      << " pad_defs_unresolved=" << summary.PadDefsUnresolved
      << " pad_observed_skipped=" << summary.SkippedObservedPad
      << " pad_pushes_rewritten=" << summary.PadPushesRewritten
+     << " clobbered_pad_pushes=" << summary.ClobberedPadPushesFound
+     << " clobbered_pad_rewritten=" << summary.ClobberedPadPushesRewritten
      << " prologue_pads=" << summary.ProloguePadsFound
      << " prologue_rewritten=" << summary.ProloguePadsRewritten
      << " reclaims=" << summary.ReclaimLoadsFound

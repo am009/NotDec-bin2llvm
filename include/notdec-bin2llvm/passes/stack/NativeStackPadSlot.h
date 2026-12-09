@@ -81,6 +81,10 @@ struct NativeStackPadSlotSummary {
   // 补位槽上真的找到了 push 形态的到达定义（其余是 sub 形态，无需处理）。
   uint64_t PadPushesFound = 0;
   uint64_t PadPushesRewritten = 0;
+  // 纯外部调用 clobber 的调用点对齐补位 push：寄存器值在到达 push 前已被
+  // 标准外部调用破坏，push 写入的是 don't-care 值，可只删 store 保留 SP 算术。
+  uint64_t ClobberedPadPushesFound = 0;
+  uint64_t ClobberedPadPushesRewritten = 0;
   // 补位 push 的到达定义跨块 / 一个调用点有多个到达定义。
   uint64_t PadPushesCrossBlock = 0;
   uint64_t PadPushesSharedDefs = 0;
