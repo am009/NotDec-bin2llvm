@@ -496,16 +496,19 @@ bool framePointerSavedCanaryPointer(llvm::Value *pointer) {
   return offset && *offset < 0;
 }
 
-bool isFramePointerRegister(const llvm::GlobalVariable &global) {
+bool isFramePointerRegister(const llvm::GlobalVariable &global,
+                            llvm::StringRef stackPointerRegister) {
   if (global.getMetadata("notdec.register") == nullptr) {
     return false;
   }
   llvm::StringRef name = registerName(global);
-  return name == "RBP" || name == "EBP" || name == "BP";
+  return name == "RBP" || name == "EBP" || name == "BP" ||
+         (!stackPointerRegister.empty() && name == stackPointerRegister);
 }
 
 std::optional<std::pair<llvm::GlobalVariable *, int64_t>>
 framePointerRegisterOffsetFromInteger(llvm::Value *value,
+                                      llvm::StringRef stackPointerRegister,
                                       std::set<llvm::Value *> &seen) {
   value = value->stripPointerCasts();
   if (!seen.insert(value).second) {
@@ -515,7 +518,8 @@ framePointerRegisterOffsetFromInteger(llvm::Value *value,
   if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
     auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
         load->getPointerOperand()->stripPointerCasts());
-    if (global != nullptr && isFramePointerRegister(*global)) {
+    if (global != nullptr &&
+        isFramePointerRegister(*global, stackPointerRegister)) {
       return std::make_pair(global, int64_t{0});
     }
     return std::nullopt;
@@ -526,15 +530,15 @@ framePointerRegisterOffsetFromInteger(llvm::Value *value,
     return std::nullopt;
   }
   if (op->getOpcode() == llvm::Instruction::Add) {
-    if (auto base =
-            framePointerRegisterOffsetFromInteger(op->getOperand(0), seen)) {
+    if (auto base = framePointerRegisterOffsetFromInteger(
+            op->getOperand(0), stackPointerRegister, seen)) {
       if (auto offset = signedConstantValue(op->getOperand(1))) {
         base->second += *offset;
         return base;
       }
     }
-    if (auto base =
-            framePointerRegisterOffsetFromInteger(op->getOperand(1), seen)) {
+    if (auto base = framePointerRegisterOffsetFromInteger(
+            op->getOperand(1), stackPointerRegister, seen)) {
       if (auto offset = signedConstantValue(op->getOperand(0))) {
         base->second += *offset;
         return base;
@@ -542,8 +546,8 @@ framePointerRegisterOffsetFromInteger(llvm::Value *value,
     }
   }
   if (op->getOpcode() == llvm::Instruction::Sub) {
-    if (auto base =
-            framePointerRegisterOffsetFromInteger(op->getOperand(0), seen)) {
+    if (auto base = framePointerRegisterOffsetFromInteger(
+            op->getOperand(0), stackPointerRegister, seen)) {
       if (auto offset = signedConstantValue(op->getOperand(1))) {
         base->second -= *offset;
         return base;
@@ -554,13 +558,15 @@ framePointerRegisterOffsetFromInteger(llvm::Value *value,
 }
 
 std::optional<std::pair<llvm::GlobalVariable *, int64_t>>
-framePointerRegisterOffset(llvm::Value *pointer) {
+framePointerRegisterOffset(llvm::Value *pointer,
+                           llvm::StringRef stackPointerRegister) {
   llvm::Value *integer = intToPtrIntegerOperand(pointer);
   if (integer == nullptr) {
     return std::nullopt;
   }
   std::set<llvm::Value *> seen;
-  return framePointerRegisterOffsetFromInteger(integer, seen);
+  return framePointerRegisterOffsetFromInteger(integer, stackPointerRegister,
+                                               seen);
 }
 
 std::optional<int64_t> offsetFromRegister(llvm::Value *value,
@@ -994,6 +1000,10 @@ bool storeIsFailCallSetup(llvm::StoreInst &store, llvm::BasicBlock &block) {
   if (store.isVolatile() || store.isAtomic()) {
     return false;
   }
+  if (storeWritesRegister(store, "ST0") ||
+      storeWritesRegister(store, "ST1")) {
+    return true;
+  }
   if (llvm::isa<llvm::ConstantInt>(store.getValueOperand())) {
     return pointerIsFailCallSetupValue(store.getPointerOperand(), block);
   }
@@ -1036,6 +1046,23 @@ bool isDiscardedSummarySetupCall(llvm::CallInst &call) {
          callee->getName().starts_with("notdec.register.summary_");
 }
 
+// GCC emits `fstp %st(0)` before calling __stack_chk_fail when the protected
+// function returns long double: the fail path must discard the x87 value that
+// is still live in ST0. The lifter represents the pop as a side-effecting
+// declaration, so it is setup rather than an arbitrary fail-side effect as
+// long as every (optional) user stays in the same fail block.
+bool isX87DiscardSetupCall(llvm::CallInst &call, llvm::BasicBlock &block) {
+  llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr || !callee->isDeclaration() ||
+      callee->getName() != "notdec.x87.pop" || call.arg_size() != 0) {
+    return false;
+  }
+  return llvm::all_of(call.users(), [&](llvm::User *user) {
+    auto *userInst = llvm::dyn_cast<llvm::Instruction>(user);
+    return userInst != nullptr && userInst->getParent() == &block;
+  });
+}
+
 bool blockOnlyCallsStackCheckFail(llvm::BasicBlock &block,
                                   std::set<llvm::Function *> &visiting,
                                   std::map<llvm::Function *, bool> &cache,
@@ -1056,6 +1083,9 @@ bool blockOnlyCallsStackCheckFail(llvm::BasicBlock &block,
           continue;
         }
         if (isDiscardedSummarySetupCall(*call)) {
+          continue;
+        }
+        if (isX87DiscardSetupCall(*call, block)) {
           continue;
         }
         return false;
@@ -1337,7 +1367,8 @@ bool registerUnmodifiedBetween(llvm::StoreInst &store,
   return true;
 }
 
-llvm::StoreInst *findSavedCanaryStore(llvm::LoadInst &savedLoad) {
+llvm::StoreInst *findSavedCanaryStore(llvm::LoadInst &savedLoad,
+                                      llvm::StringRef stackPointerRegister) {
   if (savedLoad.getParent() == nullptr) {
     return nullptr;
   }
@@ -1348,7 +1379,8 @@ llvm::StoreInst *findSavedCanaryStore(llvm::LoadInst &savedLoad) {
 
   llvm::DominatorTree dominators(*function);
   std::optional<std::pair<llvm::GlobalVariable *, int64_t>> savedFrame =
-      framePointerRegisterOffset(savedLoad.getPointerOperand());
+      framePointerRegisterOffset(savedLoad.getPointerOperand(),
+                                 stackPointerRegister);
   llvm::StoreInst *match = nullptr;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
@@ -1365,7 +1397,8 @@ llvm::StoreInst *findSavedCanaryStore(llvm::LoadInst &savedLoad) {
         continue;
       }
       std::optional<std::pair<llvm::GlobalVariable *, int64_t>> storeFrame =
-          framePointerRegisterOffset(store->getPointerOperand());
+          framePointerRegisterOffset(store->getPointerOperand(),
+                                     stackPointerRegister);
       if (!storeFrame || *storeFrame != *savedFrame) {
         continue;
       }
@@ -1388,8 +1421,10 @@ llvm::StoreInst *findSavedCanaryStore(llvm::LoadInst &savedLoad) {
   return match;
 }
 
-void eraseSavedCanaryStore(llvm::LoadInst &savedLoad) {
-  llvm::StoreInst *store = findSavedCanaryStore(savedLoad);
+void eraseSavedCanaryStore(llvm::LoadInst &savedLoad,
+                           llvm::StringRef stackPointerRegister) {
+  llvm::StoreInst *store =
+      findSavedCanaryStore(savedLoad, stackPointerRegister);
   if (store == nullptr || store->getParent() == nullptr) {
     return;
   }
@@ -1715,7 +1750,8 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
   llvm::BasicBlock *checkBlock = branch.getParent();
   llvm::Value *oldCondition = branch.getCondition();
   llvm::WeakTrackingVH savedLoadHandle(savedLoad);
-  llvm::WeakTrackingVH savedCanaryStoreHandle(findSavedCanaryStore(*savedLoad));
+  llvm::WeakTrackingVH savedCanaryStoreHandle(
+      findSavedCanaryStore(*savedLoad, stackPointerRegister));
   llvm::WeakTrackingVH conditionFlagStoreHandle(condition->FlagStore);
 
   // `sub reg, fs:0x28` is lifted into several independent TLS canary loads:
@@ -1866,7 +1902,7 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
       llvm::dyn_cast_or_null<llvm::LoadInst>(savedLoadHandle);
   if (remainingSavedLoad != nullptr) {
     if (remainingSavedLoad->use_empty()) {
-      eraseSavedCanaryStore(*remainingSavedLoad);
+      eraseSavedCanaryStore(*remainingSavedLoad, stackPointerRegister);
       eraseDeadLoadAndPointer(*remainingSavedLoad);
     }
   } else if (auto *savedStore = llvm::dyn_cast_or_null<llvm::StoreInst>(
@@ -2210,6 +2246,45 @@ bool pointerDerivesFromAlloca(llvm::Value *value,
   }
 }
 
+bool pointerMayOverlapFrameSlot(
+    llvm::Value *value, llvm::AllocaInst &frame, int64_t slotOffset,
+    uint64_t slotSize, uint64_t accessSize, const llvm::DataLayout &layout,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visited) {
+  value = value->stripPointerCasts();
+  if (!visited.insert(value).second) {
+    return false;
+  }
+  if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+          nativeFrameConstantOffset(value, layout)) {
+    if (slot->first != &frame) {
+      return false;
+    }
+    return slotOffset < slot->second + static_cast<int64_t>(accessSize) &&
+           slot->second < slotOffset + static_cast<int64_t>(slotSize);
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    if (phi->getNumIncomingValues() == 0) {
+      return true;
+    }
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (pointerMayOverlapFrameSlot(incoming, frame, slotOffset, slotSize,
+                                     accessSize, layout, visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    return pointerMayOverlapFrameSlot(select->getTrueValue(), frame, slotOffset,
+                                      slotSize, accessSize, layout, visited) ||
+           pointerMayOverlapFrameSlot(select->getFalseValue(), frame,
+                                      slotOffset, slotSize, accessSize, layout,
+                                      visited);
+  }
+  llvm::SmallPtrSet<llvm::Value *, 16> seen;
+  return pointerDerivesFromAlloca(value, &frame, seen);
+}
+
 bool orphanCanaryStoreIsSafe(llvm::StoreInst &store, llvm::AllocaInst &frame,
                              int64_t offset, uint64_t size) {
   llvm::Function *function = store.getFunction();
@@ -2244,24 +2319,11 @@ bool orphanCanaryStoreIsSafe(llvm::StoreInst &store, llvm::AllocaInst &frame,
         if (load->use_empty()) {
           continue;
         }
-        std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
-            nativeFrameConstantOffset(load->getPointerOperand(), layout);
-        if (slot) {
-          if (slot->first != &frame) {
-            continue;
-          }
-          uint64_t loadSize =
-              layout.getTypeStoreSize(load->getType()).getFixedValue();
-          if (offset < slot->second + static_cast<int64_t>(loadSize) &&
-              slot->second <
-                  offset + static_cast<int64_t>(size)) {
-            return false;
-          }
-          continue;
-        }
+        uint64_t loadSize =
+            layout.getTypeStoreSize(load->getType()).getFixedValue();
         llvm::SmallPtrSet<llvm::Value *, 16> seen;
-        if (pointerDerivesFromAlloca(load->getPointerOperand(), &frame,
-                                     seen)) {
+        if (pointerMayOverlapFrameSlot(load->getPointerOperand(), frame, offset,
+                                       size, loadSize, layout, seen)) {
           return false;
         }
         continue;
