@@ -852,6 +852,12 @@ runNativeLocalRegisterSSA(llvm::Module &module,
     printLocalTiming("simplification", localSecondsSince(tPhase));
     tPhase = std::chrono::steady_clock::now();
   }
+  if (options.RunPreNormalization && options.EnableVarArgRecovery) {
+    if (foldManualVaArgSequences(module) > 0 &&
+        options.RunStandardSimplification) {
+      runLocalSimplification(module);
+    }
+  }
 
   printLocalTiming("residual-stats", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();

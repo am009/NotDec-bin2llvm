@@ -7,6 +7,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -15,7 +16,9 @@
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/Local.h"
 
+#include <algorithm>
 #include <array>
 #include <iterator>
 #include <map>
@@ -178,6 +181,13 @@ struct VaListWindow {
   bool IntegerOnly = false;
 };
 
+// -O3 会把前几个 GP 变参 va_arg 直接剥离成对保存区的 load。每一步记录那条
+// 读和紧随其后的 gp_offset 推进写；Step 0（va_start 块里的第一条）没有推进写。
+struct PeeledGpStep {
+  llvm::LoadInst *Load = nullptr;
+  llvm::StoreInst *GpBumpStore = nullptr;
+};
+
 struct FunctionPlan {
   llvm::Function *Function = nullptr;
   NativeVarArgInfo Info;
@@ -186,6 +196,8 @@ struct FunctionPlan {
   std::vector<SaveStore> XmmSaves;
   std::vector<VaListWindow> VaListWindows;
   std::vector<llvm::Instruction *> AlTestInstructions;
+  llvm::LoadInst *PeeledStep0Load = nullptr;
+  std::vector<PeeledGpStep> PeeledGpSteps;
 };
 
 // reg_save_area 的 i64 值必须是 ptrtoint(frame + SaveAreaOffset)，允许经过
@@ -359,17 +371,76 @@ bool matchIntegerOnlyPrologue(llvm::Function &function, FunctionPlan &plan,
 }
 
 
-// 一个 GP 变参寄存器都没保存（fixed_gp=6：6 个 GP 参数寄存器全是固定参数）时的
-// 保存区 base 反推。编译器把 XMMk 存在 base+48+16k（LowerVASTART 的布局），所以
-// 每个 XMM 保存候选都能独立算出一个 base，全部一致、且落在同一个帧上才认。
-// 这里只负责"候选自洽"；保存区本身的校验仍交给后面的 FP 区间检查（区间内每个
-// store 都必须是对应槽位的 XMM 保存）。
-// 另外要求 GP 区 [base, base+48) 一个 store 都没有：既然一个 GP 变参寄存器都没
-// 保存，编译器不会写那 48 字节；有写操作说明这段自洽的 XMM 组不是变参保存区。
-bool deriveSaveAreaFromXmmSaves(llvm::Function &function, FunctionPlan &plan) {
-  std::optional<uint64_t> base;
-  llvm::AllocaInst *frame = nullptr;
-  uint64_t candidates = 0;
+// 保存区候选按 (帧, base) 分组。GP 保存寄存器 k 落在 base+8k，XMM 寄存器 k
+// 落在 base+48+16k（LowerVASTART 的布局）；同一组内下标重复说明混进了普通
+// spill，整组丢弃。GP 组允许只有一个槽（fixed_gp=5），XMM 组至少两个槽才作为
+// 候选（单个无关 ZMM spill 很常见）。
+struct SaveAreaGroup {
+  llvm::AllocaInst *Frame = nullptr;
+  uint64_t Base = 0;
+  std::vector<SaveStore> Saves;
+};
+
+bool hasUniqueSaveIndices(const std::vector<SaveStore> &saves) {
+  std::set<int> indices;
+  for (const SaveStore &save : saves) {
+    if (!indices.insert(save.Index).second) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<SaveAreaGroup> collectGpSaveGroups(llvm::Function &function) {
+  std::map<std::pair<llvm::AllocaInst *, uint64_t>, std::vector<SaveStore>>
+      groups;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr ||
+        !store->getValueOperand()->getType()->isIntegerTy(64)) {
+      continue;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(
+        stripValueCasts(store->getValueOperand()));
+    if (load == nullptr || !load->hasOneUse() ||
+        !isRegisterGlobal(load->getPointerOperand())) {
+      continue;
+    }
+    const auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+        load->getPointerOperand()->stripPointerCasts());
+    if (global == nullptr) {
+      continue;
+    }
+    int index = gpArgIndex(global->getName());
+    if (index < 0) {
+      continue;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+        frameSlot(store->getPointerOperand());
+    if (!slot) {
+      continue;
+    }
+    int64_t base = static_cast<int64_t>(slot->second) - 8 * index;
+    if (base < 0) {
+      continue;
+    }
+    groups[{slot->first, static_cast<uint64_t>(base)}].push_back(
+        SaveStore{index, slot->first, slot->second, store, load});
+  }
+  std::vector<SaveAreaGroup> result;
+  for (auto &[key, saves] : groups) {
+    if (!hasUniqueSaveIndices(saves)) {
+      continue;
+    }
+    result.push_back(
+        SaveAreaGroup{key.first, key.second, std::move(saves)});
+  }
+  return result;
+}
+
+std::vector<SaveAreaGroup> collectXmmSaveGroups(llvm::Function &function) {
+  std::map<std::pair<llvm::AllocaInst *, uint64_t>, std::vector<SaveStore>>
+      groups;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
     if (store == nullptr) {
@@ -377,8 +448,11 @@ bool deriveSaveAreaFromXmmSaves(llvm::Function &function, FunctionPlan &plan) {
     }
     auto *read = llvm::dyn_cast<llvm::CallBase>(
         stripValueCasts(store->getValueOperand()));
+    if (read == nullptr || !read->hasOneUse()) {
+      continue;
+    }
     std::optional<NativeRegisterPartialReadInfo> partial =
-        read == nullptr ? std::nullopt : parseNativeRegisterPartialRead(*read);
+        parseNativeRegisterPartialRead(*read);
     if (!partial || partial->Global == nullptr || partial->ReadWidth != 128) {
       continue;
     }
@@ -395,131 +469,27 @@ bool deriveSaveAreaFromXmmSaves(llvm::Function &function, FunctionPlan &plan) {
     if (slot->second < fieldOffset) {
       continue;
     }
-    uint64_t candidate = slot->second - fieldOffset;
-    if (base.has_value()) {
-      if (*base != candidate || frame != slot->first) {
-        return false;
-      }
-    } else {
-      base = candidate;
-      frame = slot->first;
-    }
-    ++candidates;
+    uint64_t base = slot->second - fieldOffset;
+    groups[{slot->first, base}].push_back(
+        SaveStore{index, slot->first, slot->second, store, read});
   }
-  if (!base.has_value() || candidates < 2) {
-    return false;
-  }
-  for (llvm::Instruction &inst : llvm::instructions(function)) {
-    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-    if (store == nullptr) {
+  std::vector<SaveAreaGroup> result;
+  for (auto &[key, saves] : groups) {
+    if (saves.size() < 2 || !hasUniqueSaveIndices(saves)) {
       continue;
     }
-    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-        frameSlot(store->getPointerOperand());
-    if (!slot || slot->first != frame || slot->second < *base ||
-        slot->second >= *base + GpSaveAreaSize) {
-      continue;
-    }
-    return false;
+    result.push_back(
+        SaveAreaGroup{key.first, key.second, std::move(saves)});
   }
-  plan.Frame = frame;
-  plan.Info.SaveAreaOffset = *base;
-  plan.Info.SavedRegisters.clear();
-  return true;
+  return result;
 }
 
-std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
-  FunctionPlan plan;
-  plan.Function = &function;
-
-  // 1) GP 保存区：load @REG + store 到帧槽，值只能有这一个使用者。
+std::vector<I32Store> collectConstantI32Stores(llvm::Function &function) {
+  std::vector<I32Store> stores;
   for (llvm::Instruction &inst : llvm::instructions(function)) {
     auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
     if (store == nullptr ||
-        !store->getValueOperand()->getType()->isIntegerTy(64)) {
-      continue;
-    }
-    auto *load = llvm::dyn_cast<llvm::LoadInst>(
-        stripValueCasts(store->getValueOperand()));
-    if (load == nullptr || !load->hasOneUse() ||
-        !isRegisterGlobal(load->getPointerOperand())) {
-      continue;
-    }
-    const auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
-        load->getPointerOperand()->stripPointerCasts());
-    int index = gpArgIndex(global->getName());
-    if (index < 0) {
-      continue;
-    }
-    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
-        frameSlot(store->getPointerOperand());
-    if (!slot) {
-      continue;
-    }
-    plan.GpSaves.push_back(
-        SaveStore{index, slot->first, slot->second, store, load});
-  }
-  {
-    // 函数里往往还有同寄存器的普通 spill（把入口值再存到自己的局部变量），它们
-    // 不满足 base + 8*index。旧实现要求所有 save 共用一个 base，混进这种 spill 就整
-    // 函数放弃（hi_sdscatfmt 就是这样漏掉的）。改成按 (帧, base) 分组，取最大的
-    // 一致子集作为 va_start 保存区；组内下标重复说明不是保存区。
-    // 只按 base 分组（不额外要求同一 alloca）：旧实现就是跨帧比较 offset 的，
-    // 收紧到单帧会让一部分本来能识别的函数退化。
-    std::map<int64_t, std::vector<SaveStore>> groups;
-    for (const SaveStore &save : plan.GpSaves) {
-      int64_t candidate =
-          static_cast<int64_t>(save.Offset) - 8 * save.Index;
-      groups[candidate].push_back(save);
-    }
-    const std::vector<SaveStore> *best = nullptr;
-    for (const auto &[key, saves] : groups) {
-      if (key < 0) {
-        continue;
-      }
-      std::set<int> indices;
-      bool unique = true;
-      for (const SaveStore &save : saves) {
-        if (!indices.insert(save.Index).second) {
-          unique = false;
-          break;
-        }
-      }
-      if (!unique) {
-        continue;
-      }
-      if (best == nullptr || saves.size() > best->size()) {
-        best = &saves;
-      }
-    }
-    if (best == nullptr || best->empty()) {
-      // 一个 GP 变参寄存器都没保存：fixed_gp=6 的形态（6 个 GP 参数寄存器全是
-      // 固定参数），序言只保存 XMM。base 从 XMM 保存组反推，见 helper。
-      if (!deriveSaveAreaFromXmmSaves(function, plan)) {
-        return std::nullopt;
-      }
-    } else {
-      plan.GpSaves = *best;
-      int64_t base = static_cast<int64_t>(plan.GpSaves.front().Offset) -
-                     8 * plan.GpSaves.front().Index;
-      plan.Info.SaveAreaOffset = static_cast<uint64_t>(base);
-      plan.Frame = plan.GpSaves.front().Frame;
-      std::string saved;
-      for (const SaveStore &save : plan.GpSaves) {
-        if (!saved.empty()) {
-          saved += ",";
-        }
-        saved += GpArgOrder[save.Index].str();
-      }
-      plan.Info.SavedRegisters = saved;
-    }
-  }
-
-  // 2) va_list 初始化：同一帧上相邻 4 字节的 i32 对（gp_offset=8k, fp_offset=48）。
-  std::vector<I32Store> i32Stores;
-  for (llvm::Instruction &inst : llvm::instructions(function)) {
-    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-    if (store == nullptr || !store->getValueOperand()->getType()->isIntegerTy(32)) {
+        !store->getValueOperand()->getType()->isIntegerTy(32)) {
       continue;
     }
     auto *constant =
@@ -529,11 +499,207 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
     }
     std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
         frameSlot(store->getPointerOperand());
-    if (!slot || slot->first != plan.Frame) {
+    if (!slot) {
       continue;
     }
-    i32Stores.push_back(I32Store{slot->first, slot->second,
-                                 constant->getZExtValue(), store});
+    stores.push_back(I32Store{slot->first, slot->second,
+                              constant->getZExtValue(), store});
+  }
+  return stores;
+}
+
+bool isPeeledGpSaveLoadType(llvm::Type *type) {
+  if (type->isPointerTy()) {
+    return true;
+  }
+  auto *integer = llvm::dyn_cast<llvm::IntegerType>(type);
+  return integer != nullptr && integer->getBitWidth() <= 64;
+}
+
+std::vector<llvm::LoadInst *>
+directLoadsFromFrameSlot(llvm::Function &function, llvm::AllocaInst *frame,
+                         uint64_t offset) {
+  std::vector<llvm::LoadInst *> loads;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr) {
+      continue;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+        frameSlot(load->getPointerOperand());
+    if (slot && slot->first == frame && slot->second == offset) {
+      loads.push_back(load);
+    }
+  }
+  return loads;
+}
+
+// GCC -O3 会把开头几个 GP 变参 va_arg 剥离成直接读保存区：
+//   va_start 块先读 base+8*firstIdx，并把 gp_offset 写成 8*(firstIdx+1)；
+//   后续每一步在自己的单前驱块里读 base+8*k，并写 gp_offset=8*(k+1)。
+// 只有严格完整、且保存区里的所有直接读都归入这条链时才认；否则返回
+// std::nullopt 让整个候选放弃。false 表示不满足剥离形态的前置条件，按普通
+// 序言继续校验。
+std::optional<bool> tryMatchPeeledGpVaArgs(FunctionPlan &plan) {
+  if (plan.VaListWindows.size() != 1 || plan.GpSaves.empty()) {
+    return false;
+  }
+  VaListWindow &window = plan.VaListWindows.front();
+  if (window.IntegerOnly || window.Block == nullptr) {
+    return false;
+  }
+
+  std::vector<SaveStore> saves = plan.GpSaves;
+  std::sort(saves.begin(), saves.end(),
+            [](const SaveStore &lhs, const SaveStore &rhs) {
+              return lhs.Index < rhs.Index;
+            });
+  const int firstIdx = saves.front().Index;
+  if (firstIdx < 0 || firstIdx > 4) {
+    return false;
+  }
+  if (saves.size() != static_cast<size_t>(6 - firstIdx)) {
+    return false;
+  }
+  for (size_t index = 0; index < saves.size(); ++index) {
+    if (saves[index].Index != firstIdx + static_cast<int>(index)) {
+      return false;
+    }
+  }
+  if (plan.Info.FixedGp != static_cast<uint64_t>(firstIdx + 1)) {
+    return false;
+  }
+  for (const SaveStore &save : saves) {
+    if (save.Frame != plan.Frame ||
+        save.Offset !=
+            plan.Info.SaveAreaOffset + 8 * static_cast<uint64_t>(save.Index)) {
+      return false;
+    }
+  }
+
+  const uint64_t step0Offset =
+      plan.Info.SaveAreaOffset + 8 * static_cast<uint64_t>(firstIdx);
+  llvm::LoadInst *step0 = nullptr;
+  for (llvm::LoadInst *load :
+       directLoadsFromFrameSlot(*plan.Function, plan.Frame, step0Offset)) {
+    if (load->getParent() != window.Block) {
+      continue;
+    }
+    if (step0 != nullptr) {
+      return std::nullopt;
+    }
+    step0 = load;
+  }
+  if (step0 == nullptr || !isPeeledGpSaveLoadType(step0->getType())) {
+    return std::nullopt;
+  }
+
+  std::vector<PeeledGpStep> steps;
+  steps.push_back(PeeledGpStep{step0, nullptr});
+  llvm::BasicBlock *previousBlock = window.Block;
+  for (int index = firstIdx + 1; index <= 5; ++index) {
+    const uint64_t offset =
+        plan.Info.SaveAreaOffset + 8 * static_cast<uint64_t>(index);
+    std::vector<llvm::LoadInst *> loads =
+        directLoadsFromFrameSlot(*plan.Function, plan.Frame, offset);
+    if (loads.empty()) {
+      break;
+    }
+    if (loads.size() != 1) {
+      return std::nullopt;
+    }
+    llvm::LoadInst *load = loads.front();
+    if (!isPeeledGpSaveLoadType(load->getType()) ||
+        load->getParent() == nullptr) {
+      return std::nullopt;
+    }
+    if (load->getParent()->getSinglePredecessor() != previousBlock) {
+      return std::nullopt;
+    }
+    llvm::StoreInst *bumpStore = nullptr;
+    for (llvm::Instruction &inst : *load->getParent()) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr ||
+          !store->getValueOperand()->getType()->isIntegerTy(32)) {
+        continue;
+      }
+      auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+      if (constant == nullptr ||
+          constant->getZExtValue() !=
+              static_cast<uint64_t>(8 * (index + 1))) {
+        continue;
+      }
+      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+          frameSlot(store->getPointerOperand());
+      if (!slot || slot->first != plan.Frame ||
+          slot->second != window.GpOffset) {
+        continue;
+      }
+      bumpStore = store;
+      break;
+    }
+    if (bumpStore == nullptr) {
+      return std::nullopt;
+    }
+    steps.push_back(PeeledGpStep{load, bumpStore});
+    previousBlock = load->getParent();
+  }
+
+  // 完整性护栏：保存区里的每一条直接 load 都必须归入上面的剥离步骤。只要
+  // 有一条对不上就整体放弃，绝不留下半改的读。
+  std::set<llvm::LoadInst *> matchedLoads;
+  for (const PeeledGpStep &step : steps) {
+    matchedLoads.insert(step.Load);
+  }
+  for (llvm::Instruction &inst : llvm::instructions(*plan.Function)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr) {
+      continue;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+        frameSlot(load->getPointerOperand());
+    if (!slot || slot->first != plan.Frame ||
+        slot->second < plan.Info.SaveAreaOffset ||
+        slot->second >= plan.Info.SaveAreaOffset + GpSaveAreaSize) {
+      continue;
+    }
+    if (matchedLoads.count(load) == 0) {
+      return std::nullopt;
+    }
+  }
+
+  plan.Info.FixedGp = static_cast<uint64_t>(firstIdx);
+  plan.PeeledStep0Load = step0;
+  plan.PeeledGpSteps = std::move(steps);
+  return true;
+}
+
+std::optional<FunctionPlan>
+validateSaveAreaCandidate(llvm::Function &function,
+                          const std::vector<I32Store> &allI32Stores,
+                          llvm::AllocaInst *frame, uint64_t saveAreaOffset,
+                          const std::vector<SaveStore> &gpSaves) {
+  FunctionPlan plan;
+  plan.Function = &function;
+  plan.Frame = frame;
+  plan.Info.SaveAreaOffset = saveAreaOffset;
+  plan.GpSaves = gpSaves;
+  std::string saved;
+  for (const SaveStore &save : plan.GpSaves) {
+    if (!saved.empty()) {
+      saved += ",";
+    }
+    saved += GpArgOrder[save.Index].str();
+  }
+  plan.Info.SavedRegisters = saved;
+
+  // 1) va_list 初始化：同一帧上相邻 4 字节的 i32 对（gp_offset=8k, fp_offset=48）。
+  std::vector<I32Store> i32Stores;
+  for (const I32Store &store : allI32Stores) {
+    if (store.Frame == plan.Frame) {
+      i32Stores.push_back(store);
+    }
   }
   std::optional<uint64_t> fixedGp;
   std::vector<VaListWindow> vaListWindows;
@@ -547,7 +713,8 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
       // gp_offset），把它和入口块的 fp_offset=48 配成一对会得到另一个
       // fixed_gp，触发下面的冲突检查而放弃整个函数。只接受同块配对；同块内
       // 仍出现多个不同 gp_offset 时，下面的 fixedGp 冲突检查继续保守拒绝。
-      if (gp.Store->getParent() != fp.Store->getParent()) {
+      if (gp.Store->getParent() == nullptr ||
+          gp.Store->getParent() != fp.Store->getParent()) {
         continue;
       }
       if (gp.Offset + 4 != fp.Offset || gp.Value % 8 != 0 ||
@@ -609,6 +776,14 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
   // metadata / 诊断只记第一个初始化点的槽（va_list= 目前没有别的消费者）。
   plan.Info.VaListOffset = vaListWindows.front().GpOffset;
   plan.VaListWindows = std::move(vaListWindows);
+  // GCC -O3 可能把入口几个 GP va_arg 剥离成对保存区的直接读，并把窗口的
+  // gp_offset 推进到剥离后的值。严格识别这条链；识别失败整体放弃候选。
+  if (!integerOnlyPrologue) {
+    std::optional<bool> peeled = tryMatchPeeledGpVaArgs(plan);
+    if (!peeled.has_value()) {
+      return std::nullopt;
+    }
+  }
   // 只保存了 1 个 GP 槽：只有"变参 GP 寄存器只剩 R9 一个"（fixed_gp=5）时才
   // 成立 —— 此时保存区本来就只有一个槽，编译器生成的序言就是这么写的
   // （lighttpd 的 log_pri(errh,msg,pri,int,fmt,...) 变参全在 R9）。旧实现要求
@@ -622,8 +797,25 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
   // 零 GP 槽同理：只有"6 个 GP 参数寄存器全是固定参数"（fixed_gp=6）时，编译器
   // 才会一个 GP 变参寄存器都不保存。gp_offset 对不上说明前面那段自洽的 XMM 组
   // 不是变参保存区。
-  if (plan.GpSaves.empty() && plan.Info.FixedGp != 6) {
-    return std::nullopt;
+  if (plan.GpSaves.empty()) {
+    if (plan.Info.FixedGp != 6) {
+      return std::nullopt;
+    }
+    // 既然一个 GP 变参寄存器都没保存，编译器不会写 [base, base+48)。有 store
+    // 说明这组自洽的 XMM 候选不是真正的变参保存区。
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+          frameSlot(store->getPointerOperand());
+      if (slot && slot->first == plan.Frame &&
+          slot->second >= plan.Info.SaveAreaOffset &&
+          slot->second < plan.Info.SaveAreaOffset + GpSaveAreaSize) {
+        return std::nullopt;
+      }
+    }
   }
   // 保存的寄存器必须都是变参寄存器（固定参数的槽不该出现在保存区里；
   // -O0 那种保存全部 6 个的形态本轮保守跳过）。
@@ -849,6 +1041,56 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
   }
 
   return plan;
+}
+
+// 所有通过完整校验的候选里，保存的寄存器总数最多者胜；平局先看 XMM 槽数，
+// 再看更低的 SaveAreaOffset，保证跨平台/跨遍历顺序结果确定。
+bool isBetterVarArgPlan(const FunctionPlan &candidate, const FunctionPlan &best) {
+  const uint64_t candidateTotal =
+      candidate.GpSaves.size() + candidate.XmmSaves.size();
+  const uint64_t bestTotal = best.GpSaves.size() + best.XmmSaves.size();
+  if (candidateTotal != bestTotal) {
+    return candidateTotal > bestTotal;
+  }
+  if (candidate.XmmSaves.size() != best.XmmSaves.size()) {
+    return candidate.XmmSaves.size() > best.XmmSaves.size();
+  }
+  return candidate.Info.SaveAreaOffset < best.Info.SaveAreaOffset;
+}
+
+std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
+  const std::vector<I32Store> i32Stores = collectConstantI32Stores(function);
+
+  std::map<std::pair<llvm::AllocaInst *, uint64_t>, SaveAreaGroup> candidates;
+  for (SaveAreaGroup &group : collectGpSaveGroups(function)) {
+    SaveAreaGroup &candidate = candidates[{group.Frame, group.Base}];
+    candidate.Frame = group.Frame;
+    candidate.Base = group.Base;
+    candidate.Saves = std::move(group.Saves);
+  }
+  // XMM 组只负责贡献 (帧, base) 候选；真正的 XMM 保存槽由 FP 区间校验统一
+  // 枚举，不直接信任收集阶段的子集。
+  for (SaveAreaGroup &group : collectXmmSaveGroups(function)) {
+    SaveAreaGroup &candidate = candidates[{group.Frame, group.Base}];
+    candidate.Frame = group.Frame;
+    candidate.Base = group.Base;
+  }
+  if (candidates.empty()) {
+    return std::nullopt;
+  }
+
+  std::optional<FunctionPlan> best;
+  for (auto &[key, group] : candidates) {
+    std::optional<FunctionPlan> plan = validateSaveAreaCandidate(
+        function, i32Stores, group.Frame, group.Base, group.Saves);
+    if (!plan.has_value()) {
+      continue;
+    }
+    if (!best.has_value() || isBetterVarArgPlan(*plan, *best)) {
+      best = std::move(plan);
+    }
+  }
+  return best;
 }
 
 void eraseIfDead(llvm::Instruction *inst) {
@@ -1096,14 +1338,28 @@ void applyPlan(FunctionPlan &plan, NativeVarArgRewriteSummary &summary) {
   for (const VaListWindow &window : plan.VaListWindows) {
     for (size_t index = 0; index < window.GpStores.size(); ++index) {
       llvm::Instruction *gpStore = window.GpStores[index];
-      // 窗口的第一个点保持旧行为：插在该窗口最早的字段 store 前。
+      // 窗口的第一个点保持旧行为：插在该窗口最早的字段 store 前。剥离形态
+      // 下 Step 0 的直接读可能比字段 store 更早，va_start 必须支配第一条
+      // va_arg，所以取两者中更早的位置。
       llvm::Instruction *insertBefore =
           index == 0 ? window.FieldStores.front() : gpStore;
+      if (index == 0 && plan.PeeledStep0Load != nullptr &&
+          plan.PeeledStep0Load->getParent() == window.Block &&
+          plan.PeeledStep0Load->comesBefore(insertBefore)) {
+        insertBefore = plan.PeeledStep0Load;
+      }
       llvm::IRBuilder<> builder(insertBefore);
       builder.CreateCall(
           vaStart, {llvm::cast<llvm::StoreInst>(gpStore)->getPointerOperand()});
       ++summary.VaStartCallsInserted;
     }
+  }
+  // 记下 va_list 指针：字段 store 马上会被删掉，不能之后再从 store 上取。
+  llvm::Value *peeledVaListPointer = nullptr;
+  if (!plan.PeeledGpSteps.empty()) {
+    peeledVaListPointer = llvm::cast<llvm::StoreInst>(
+                              plan.VaListWindows.front().GpStores.front())
+                              ->getPointerOperand();
   }
   for (const VaListWindow &window : plan.VaListWindows) {
     std::set<std::pair<llvm::BasicBlock *, llvm::Value *>> deadOverflowValues;
@@ -1125,6 +1381,24 @@ void applyPlan(FunctionPlan &plan, NativeVarArgRewriteSummary &summary) {
     for (const auto &[block, value] : deadOverflowValues) {
       eraseDeadOverflowScratchRegStores(block, value);
       eraseDeadValueChain(value);
+    }
+  }
+
+  // 3b) 剥离的 GP va_arg：把保存区直读换成 va_arg，并删掉手工推进写。
+  if (peeledVaListPointer != nullptr) {
+    for (const PeeledGpStep &step : plan.PeeledGpSteps) {
+      if (step.Load == nullptr || step.Load->getParent() == nullptr) {
+        continue;
+      }
+      llvm::IRBuilder<> builder(step.Load);
+      llvm::Value *vaArg =
+          builder.CreateVAArg(peeledVaListPointer, step.Load->getType());
+      step.Load->replaceAllUsesWith(vaArg);
+      step.Load->eraseFromParent();
+      if (step.GpBumpStore != nullptr &&
+          step.GpBumpStore->getParent() != nullptr) {
+        step.GpBumpStore->eraseFromParent();
+      }
     }
   }
 
@@ -1628,6 +1902,1926 @@ std::optional<ManualVaArg> matchManualVaArg(llvm::BranchInst &branch) {
   return std::nullopt;
 }
 
+// ---------------------------------------------------------------------------
+// Stage 2b：GCC O2/Os 把 va_arg 循环寄存器提升之后，gp_offset/overflow_arg_area
+// 只保留在 SSA PHI 里，循环出口才把最终值写回 va_list。下面两个折叠器只认
+// 这一种固定形态，任何一项对不上都整体放弃（返回 0，不改 IR）。
+// ---------------------------------------------------------------------------
+
+bool isVaStartCall(const llvm::Instruction &instruction) {
+  auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+  if (call == nullptr) {
+    return false;
+  }
+  if (const llvm::Function *callee = call->getCalledFunction()) {
+    if (callee->getName().starts_with("llvm.va_start")) {
+      return true;
+    }
+  }
+  return call->getIntrinsicID() == llvm::Intrinsic::vastart;
+}
+
+bool isFoldableVaArgLoadType(llvm::Type *type) {
+  if (type->isPointerTy()) {
+    return true;
+  }
+  auto *integer = llvm::dyn_cast<llvm::IntegerType>(type);
+  return integer != nullptr &&
+         (integer->getBitWidth() == 32 || integer->getBitWidth() == 64);
+}
+
+std::optional<uint64_t> frameOffsetInRange(llvm::Value *pointer,
+                                           llvm::AllocaInst *frame,
+                                           uint64_t rangeBegin,
+                                           uint64_t rangeEnd) {
+  std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+      frameSlot(pointer);
+  if (!slot || slot->first != frame || slot->second < rangeBegin ||
+      slot->second >= rangeEnd) {
+    return std::nullopt;
+  }
+  return slot->second;
+}
+
+bool isFrameAddressInteger(llvm::Value *value, llvm::AllocaInst *frame,
+                           uint64_t frameOffset) {
+  auto *pointerToInt = llvm::dyn_cast<llvm::PtrToIntInst>(value);
+  if (pointerToInt == nullptr) {
+    return false;
+  }
+  std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+      frameSlot(pointerToInt->getPointerOperand());
+  return slot.has_value() && slot->first == frame &&
+         slot->second == frameOffset;
+}
+
+bool isSliceOfInteger(llvm::Value *value, llvm::Value *source, uint64_t lo,
+                      uint64_t width) {
+  auto *sourceType = llvm::dyn_cast<llvm::IntegerType>(source->getType());
+  auto *valueType = llvm::dyn_cast<llvm::IntegerType>(value->getType());
+  if (sourceType == nullptr || valueType == nullptr ||
+      valueType->getBitWidth() != width) {
+    return false;
+  }
+  const uint64_t sourceWidth = sourceType->getBitWidth();
+  if (lo == 0 && width == sourceWidth) {
+    return stripValueCasts(value) == stripValueCasts(source);
+  }
+  if (lo >= sourceWidth) {
+    return false;
+  }
+  auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value);
+  if (trunc == nullptr) {
+    return false;
+  }
+  llvm::Value *inner = trunc->getOperand(0);
+  if (lo == 0) {
+    return stripValueCasts(inner) == stripValueCasts(source);
+  }
+  auto *shift = llvm::dyn_cast<llvm::BinaryOperator>(inner);
+  if (shift == nullptr || shift->getOpcode() != llvm::Instruction::LShr) {
+    return false;
+  }
+  auto *amount = llvm::dyn_cast<llvm::ConstantInt>(shift->getOperand(1));
+  return amount != nullptr && amount->getZExtValue() == lo &&
+         stripValueCasts(shift->getOperand(0)) == stripValueCasts(source);
+}
+
+bool isSliceOfAddress(llvm::Value *value, llvm::Value *source, uint64_t lo,
+                      uint64_t width) {
+  return isSliceOfInteger(value, source, lo, width);
+}
+
+// 一个被寄存器提升的 va_list 计数器通道：可以是单个 PHI，也可以是 range SSA
+// 在头块里用 zext+shl+or 拼出来的多段连续 PHI。Families[i] 是第 i 段在循环
+// 出口仍代表同一计数器的 PHI 家族（头段 PHI、latch 段 PHI、出口段 PHI）。
+struct LoopCounterSegment {
+  llvm::PHINode *Phi = nullptr;
+  uint64_t Lo = 0;
+  uint64_t Width = 0;
+};
+
+struct LoopCounterChannel {
+  std::vector<LoopCounterSegment> Segments;
+  std::vector<std::set<llvm::Value *>> Families;
+  uint64_t TotalWidth = 0;
+  llvm::Value *FullReassembly = nullptr;
+
+  bool isSingle() const { return Segments.size() == 1; }
+
+  bool familyContains(size_t index, llvm::Value *value) const {
+    return index < Families.size() &&
+           Families[index].count(stripValueCasts(value)) != 0;
+  }
+};
+
+bool isWidenedInteger(llvm::Value *value, llvm::Value *narrow) {
+  if (stripValueCasts(value) == stripValueCasts(narrow)) {
+    return true;
+  }
+  auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value);
+  return zext != nullptr &&
+         stripValueCasts(zext->getOperand(0)) == stripValueCasts(narrow);
+}
+
+bool matchSaveAreaBase(llvm::Value *value, llvm::AllocaInst *frame,
+                       uint64_t saveAreaOffset, uint64_t vaListOffset,
+                       llvm::CallBase &vaStartCall,
+                       llvm::DominatorTree &dominatorTree,
+                       llvm::LoadInst *&regSaveLoad) {
+  regSaveLoad = nullptr;
+  if (isFrameAddressInteger(value, frame, saveAreaOffset)) {
+    return true;
+  }
+  auto *load = llvm::dyn_cast<llvm::LoadInst>(stripValueCasts(value));
+  if (load == nullptr || !load->getType()->isIntegerTy(64) ||
+      load->isVolatile() || load->isAtomic()) {
+    return false;
+  }
+  std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+      frameSlot(load->getPointerOperand());
+  if (!slot || slot->first != frame || slot->second != vaListOffset + 16) {
+    return false;
+  }
+  if (load->getParent() == vaStartCall.getParent()) {
+    if (!vaStartCall.comesBefore(load)) {
+      return false;
+    }
+  } else if (!dominatorTree.dominates(vaStartCall.getParent(),
+                                      load->getParent())) {
+    return false;
+  }
+  regSaveLoad = load;
+  return true;
+}
+
+struct RegisterSaveAddress {
+  llvm::BinaryOperator *Add = nullptr;
+  llvm::LoadInst *RegSaveLoad = nullptr;
+};
+
+std::optional<RegisterSaveAddress> findRegisterSaveAddress(
+    llvm::BasicBlock &block, llvm::AllocaInst *frame,
+    uint64_t saveAreaOffset, uint64_t vaListOffset, llvm::Value *gpValue,
+    llvm::CallBase &vaStartCall, llvm::DominatorTree &dominatorTree) {
+  std::optional<RegisterSaveAddress> result;
+  for (llvm::Instruction &instruction : block) {
+    auto *add = llvm::dyn_cast<llvm::BinaryOperator>(&instruction);
+    if (add == nullptr || add->getOpcode() != llvm::Instruction::Add ||
+        !add->getType()->isIntegerTy(64)) {
+      continue;
+    }
+    for (unsigned swap = 0; swap < 2; ++swap) {
+      llvm::Value *base = add->getOperand(swap);
+      llvm::Value *offset = add->getOperand(1 - swap);
+      if (!isWidenedInteger(offset, gpValue)) {
+        continue;
+      }
+      llvm::LoadInst *regSaveLoad = nullptr;
+      if (!matchSaveAreaBase(base, frame, saveAreaOffset, vaListOffset,
+                             vaStartCall, dominatorTree, regSaveLoad)) {
+        continue;
+      }
+      if (result.has_value()) {
+        // 同一个块里两条都能当 save_area + gp_offset 的加法：无法判断哪条
+        // 真的被负载使用，保守放弃。
+        return std::nullopt;
+      }
+      result = RegisterSaveAddress{add, regSaveLoad};
+    }
+  }
+  return result;
+}
+
+void expandPhiFamily(llvm::Function &function,
+                     std::set<llvm::Value *> &family) {
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (llvm::BasicBlock &block : function) {
+      for (llvm::PHINode &phi : block.phis()) {
+        if (family.count(&phi) != 0) {
+          continue;
+        }
+        bool allIncomingInFamily = true;
+        bool hasIncoming = false;
+        for (llvm::Value *incoming : phi.incoming_values()) {
+          llvm::Value *stripped = stripValueCasts(incoming);
+          if (stripped == &phi) {
+            continue;
+          }
+          hasIncoming = true;
+          if (family.count(stripped) == 0) {
+            allIncomingInFamily = false;
+            break;
+          }
+        }
+        if (allIncomingInFamily && hasIncoming) {
+          family.insert(&phi);
+          changed = true;
+        }
+      }
+    }
+  }
+}
+
+void collectSliceInstructions(llvm::Value *value,
+                              std::set<llvm::Instruction *> &build) {
+  auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value);
+  if (trunc == nullptr) {
+    return;
+  }
+  build.insert(trunc);
+  auto *shift = llvm::dyn_cast<llvm::BinaryOperator>(trunc->getOperand(0));
+  if (shift != nullptr && shift->getOpcode() == llvm::Instruction::LShr) {
+    build.insert(shift);
+  }
+}
+
+struct AddressSegment {
+  llvm::PHINode *Phi = nullptr;
+  uint64_t Lo = 0;
+  uint64_t Width = 0;
+};
+
+bool collectAddressSegments(llvm::Value *value,
+                            std::vector<AddressSegment> &segments,
+                            std::set<llvm::Instruction *> &build) {
+  value = value->stripPointerCasts();
+  if (auto *orInstruction = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+    if (orInstruction->getOpcode() == llvm::Instruction::Or) {
+      build.insert(orInstruction);
+      return collectAddressSegments(orInstruction->getOperand(0), segments,
+                                    build) &&
+             collectAddressSegments(orInstruction->getOperand(1), segments,
+                                    build);
+    }
+    if (orInstruction->getOpcode() == llvm::Instruction::Shl) {
+      auto *amount =
+          llvm::dyn_cast<llvm::ConstantInt>(orInstruction->getOperand(1));
+      if (amount == nullptr) {
+        return false;
+      }
+      build.insert(orInstruction);
+      llvm::Value *inner = orInstruction->getOperand(0);
+      if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(inner)) {
+        build.insert(zext);
+        inner = zext->getOperand(0);
+      }
+      auto *phi = llvm::dyn_cast<llvm::PHINode>(inner);
+      if (phi == nullptr || !phi->getType()->isIntegerTy()) {
+        return false;
+      }
+      segments.push_back(
+          AddressSegment{phi, amount->getZExtValue(),
+                         phi->getType()->getIntegerBitWidth()});
+      return true;
+    }
+  }
+  if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+    build.insert(zext);
+    value = zext->getOperand(0);
+  }
+  auto *phi = llvm::dyn_cast<llvm::PHINode>(value);
+  if (phi == nullptr || !phi->getType()->isIntegerTy()) {
+    return false;
+  }
+  segments.push_back(
+      AddressSegment{phi, 0, phi->getType()->getIntegerBitWidth()});
+  return true;
+}
+
+bool collectCounterChannel(llvm::Value *value, llvm::BasicBlock &header,
+                           LoopCounterChannel &channel,
+                           std::set<llvm::Instruction *> &build,
+                           llvm::ArrayRef<uint64_t> allowedWidths) {
+  std::vector<AddressSegment> raw;
+  std::set<llvm::Instruction *> localBuild;
+  if (!collectAddressSegments(value, raw, localBuild) || raw.empty()) {
+    return false;
+  }
+  std::sort(raw.begin(), raw.end(),
+            [](const AddressSegment &lhs, const AddressSegment &rhs) {
+              return lhs.Lo < rhs.Lo;
+            });
+  uint64_t expected = 0;
+  std::vector<LoopCounterSegment> segments;
+  for (const AddressSegment &segment : raw) {
+    if (segment.Phi == nullptr || segment.Width == 0 ||
+        segment.Lo != expected || segment.Lo + segment.Width > 64 ||
+        segment.Phi->getParent() != &header ||
+        segment.Phi->getNumIncomingValues() != 2 ||
+        !segment.Phi->getType()->isIntegerTy() ||
+        segment.Phi->getType()->getIntegerBitWidth() != segment.Width) {
+      return false;
+    }
+    segments.push_back(
+        LoopCounterSegment{segment.Phi, segment.Lo, segment.Width});
+    expected += segment.Width;
+  }
+  if (expected == 0 ||
+      std::find(allowedWidths.begin(), allowedWidths.end(), expected) ==
+          allowedWidths.end()) {
+    return false;
+  }
+  channel.Segments = std::move(segments);
+  channel.TotalWidth = expected;
+  channel.FullReassembly = value;
+  build.insert(localBuild.begin(), localBuild.end());
+  return true;
+}
+
+
+void initializeChannelFamilies(llvm::Function &function,
+                               LoopCounterChannel &channel,
+                               llvm::ArrayRef<llvm::PHINode *> latchPhis) {
+  channel.Families.clear();
+  channel.Families.resize(channel.Segments.size());
+  for (size_t index = 0; index < channel.Segments.size(); ++index) {
+    channel.Families[index].insert(channel.Segments[index].Phi);
+    if (index < latchPhis.size() && latchPhis[index] != nullptr) {
+      channel.Families[index].insert(latchPhis[index]);
+      // matchGpLatch/validateOvfChannel 已严格验证 latchPhi 的两个 incoming
+      // 恰好是 segment.Phi 与 next 的对应切片。出口 PHI（例如 O2/echo
+      // bb_5075 的延迟写回 PHI）直接汇合 next 切片，必须把 next 切片也纳入
+      // 家族，expandPhiFamily 才会把它认成出口 PHI。
+      for (llvm::Value *incoming : latchPhis[index]->incoming_values()) {
+        channel.Families[index].insert(stripValueCasts(incoming));
+      }
+    }
+    expandPhiFamily(function, channel.Families[index]);
+  }
+}
+
+std::optional<size_t> findChannelSegment(const LoopCounterChannel &channel,
+                                         llvm::Value *phi, uint64_t lo,
+                                         uint64_t width) {
+  for (size_t index = 0; index < channel.Segments.size(); ++index) {
+    const LoopCounterSegment &segment = channel.Segments[index];
+    if (segment.Lo == lo && segment.Width == width &&
+        (phi == segment.Phi || channel.familyContains(index, phi))) {
+      return index;
+    }
+  }
+  return std::nullopt;
+}
+
+bool collectChannelValueSegments(llvm::Value *value,
+                                 const LoopCounterChannel &channel,
+                                 std::vector<LoopCounterSegment> &segments,
+                                 std::set<llvm::Instruction *> &build) {
+  std::vector<AddressSegment> raw;
+  std::set<llvm::Instruction *> localBuild;
+  if (!collectAddressSegments(value, raw, localBuild) || raw.empty()) {
+    return false;
+  }
+  std::sort(raw.begin(), raw.end(),
+            [](const AddressSegment &lhs, const AddressSegment &rhs) {
+              return lhs.Lo < rhs.Lo;
+            });
+  uint64_t expected = 0;
+  for (const AddressSegment &segment : raw) {
+    if (segment.Phi == nullptr || segment.Width == 0 ||
+        segment.Lo != expected ||
+        !findChannelSegment(channel, segment.Phi, segment.Lo,
+                            segment.Width)) {
+      return false;
+    }
+    segments.push_back(
+        LoopCounterSegment{segment.Phi, segment.Lo, segment.Width});
+    expected += segment.Width;
+  }
+  if (expected == 0 || expected > channel.TotalWidth) {
+    return false;
+  }
+  build.insert(localBuild.begin(), localBuild.end());
+  return true;
+}
+
+bool matchChannelValue(llvm::Value *value, const LoopCounterChannel &channel,
+                       bool allowZeroExtendedPrefix,
+                       std::set<llvm::Instruction *> &build) {
+  std::vector<LoopCounterSegment> segments;
+  std::set<llvm::Instruction *> localBuild;
+  if (!collectChannelValueSegments(value, channel, segments, localBuild)) {
+    return false;
+  }
+  const uint64_t covered = segments.back().Lo + segments.back().Width;
+  if (covered != channel.TotalWidth &&
+      (!allowZeroExtendedPrefix || covered < 8)) {
+    return false;
+  }
+  build.insert(localBuild.begin(), localBuild.end());
+  return true;
+}
+
+struct ChannelSlicePiece {
+  llvm::PHINode *Phi = nullptr;
+  uint64_t Lo = 0;
+  uint64_t Width = 0;
+};
+
+bool expandChannelSlice(llvm::Value *value, uint64_t base, uint64_t clip,
+                        std::vector<ChannelSlicePiece> &pieces,
+                        std::set<llvm::Instruction *> &build) {
+  value = value->stripPointerCasts();
+  if (base >= clip) {
+    return true;
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    if (!phi->getType()->isIntegerTy()) {
+      return false;
+    }
+    const uint64_t width = phi->getType()->getIntegerBitWidth();
+    if (base + width > clip) {
+      return false;
+    }
+    pieces.push_back(ChannelSlicePiece{phi, base, width});
+    return true;
+  }
+  if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value)) {
+    if (!trunc->getType()->isIntegerTy()) {
+      return false;
+    }
+    const uint64_t width = trunc->getType()->getIntegerBitWidth();
+    const uint64_t childClip = std::min(clip, base + width);
+    build.insert(trunc);
+    return expandChannelSlice(trunc->getOperand(0), base, childClip, pieces,
+                              build);
+  }
+  if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(value)) {
+    if (!zext->getType()->isIntegerTy()) {
+      return false;
+    }
+    build.insert(zext);
+    return expandChannelSlice(zext->getOperand(0), base, clip, pieces, build);
+  }
+  if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+    if (binary->getOpcode() == llvm::Instruction::Or) {
+      build.insert(binary);
+      return expandChannelSlice(binary->getOperand(0), base, clip, pieces,
+                                build) &&
+             expandChannelSlice(binary->getOperand(1), base, clip, pieces,
+                                build);
+    }
+    if (binary->getOpcode() == llvm::Instruction::Shl) {
+      auto *amount = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+      if (amount == nullptr) {
+        return false;
+      }
+      build.insert(binary);
+      return expandChannelSlice(binary->getOperand(0),
+                                base + amount->getZExtValue(), clip, pieces,
+                                build);
+    }
+  }
+  return false;
+}
+
+bool isSliceOfChannel(llvm::Value *value, const LoopCounterChannel &channel,
+                      llvm::Value *fullReassembly, uint64_t lo, uint64_t width,
+                      std::set<llvm::Instruction *> &build) {
+  std::set<llvm::Instruction *> localBuild;
+  if (fullReassembly != nullptr &&
+      isSliceOfInteger(value, fullReassembly, lo, width)) {
+    collectSliceInstructions(value, localBuild);
+    build.insert(localBuild.begin(), localBuild.end());
+    return true;
+  }
+  std::vector<ChannelSlicePiece> pieces;
+  if (!expandChannelSlice(value, lo, lo + width, pieces, localBuild)) {
+    return false;
+  }
+  std::sort(pieces.begin(), pieces.end(),
+            [](const ChannelSlicePiece &lhs, const ChannelSlicePiece &rhs) {
+              return lhs.Lo < rhs.Lo;
+            });
+  uint64_t expected = lo;
+  for (const ChannelSlicePiece &piece : pieces) {
+    if (piece.Phi == nullptr || piece.Width == 0 ||
+        piece.Lo != expected ||
+        !findChannelSegment(channel, piece.Phi, piece.Lo, piece.Width)) {
+      return false;
+    }
+    expected += piece.Width;
+  }
+  if (expected != lo + width) {
+    return false;
+  }
+  build.insert(localBuild.begin(), localBuild.end());
+  return true;
+}
+
+bool matchSplitAddress(llvm::Value *address, llvm::BasicBlock &join,
+                       llvm::BasicBlock &reg, llvm::BasicBlock &stack,
+                       llvm::Value *regAddress,
+                       const LoopCounterChannel &ovfChannel,
+                       llvm::Value *ovfReassembly,
+                       std::set<llvm::Instruction *> &build) {
+  std::vector<AddressSegment> segments;
+  if (!collectAddressSegments(address, segments, build) ||
+      segments.empty()) {
+    return false;
+  }
+  std::sort(segments.begin(), segments.end(),
+            [](const AddressSegment &lhs, const AddressSegment &rhs) {
+              return lhs.Lo < rhs.Lo;
+            });
+  uint64_t expected = 0;
+  for (const AddressSegment &segment : segments) {
+    if (segment.Phi == nullptr || segment.Width == 0 ||
+        segment.Lo != expected || segment.Lo + segment.Width > 64 ||
+        segment.Phi->getParent() != &join ||
+        segment.Phi->getNumIncomingValues() != 2) {
+      return false;
+    }
+    llvm::Value *regIncoming = nullptr;
+    llvm::Value *stackIncoming = nullptr;
+    for (unsigned index = 0; index < segment.Phi->getNumIncomingValues();
+         ++index) {
+      llvm::BasicBlock *block = segment.Phi->getIncomingBlock(index);
+      if (block == &reg) {
+        regIncoming = segment.Phi->getIncomingValue(index);
+      } else if (block == &stack) {
+        stackIncoming = segment.Phi->getIncomingValue(index);
+      } else {
+        return false;
+      }
+    }
+    if (regIncoming == nullptr || stackIncoming == nullptr ||
+        !isSliceOfAddress(regIncoming, regAddress, segment.Lo,
+                          segment.Width) ||
+        !isSliceOfChannel(stackIncoming, ovfChannel, ovfReassembly,
+                          segment.Lo, segment.Width, build)) {
+      return false;
+    }
+    build.insert(segment.Phi);
+    collectSliceInstructions(regIncoming, build);
+    expected += segment.Width;
+  }
+  return expected == 64;
+}
+
+std::optional<llvm::Value *> integerSliceSource(llvm::Value *value,
+                                                uint64_t lo, uint64_t width) {
+  auto *valueType = llvm::dyn_cast<llvm::IntegerType>(value->getType());
+  if (valueType == nullptr || valueType->getBitWidth() != width) {
+    return std::nullopt;
+  }
+  if (lo == 0 && width == 64) {
+    return stripValueCasts(value);
+  }
+  auto *trunc = llvm::dyn_cast<llvm::TruncInst>(value);
+  if (trunc == nullptr) {
+    return std::nullopt;
+  }
+  llvm::Value *inner = trunc->getOperand(0);
+  if (lo == 0) {
+    auto *innerType = llvm::dyn_cast<llvm::IntegerType>(inner->getType());
+    if (innerType == nullptr || innerType->getBitWidth() < width) {
+      return std::nullopt;
+    }
+    return stripValueCasts(inner);
+  }
+  auto *shift = llvm::dyn_cast<llvm::BinaryOperator>(inner);
+  if (shift == nullptr || shift->getOpcode() != llvm::Instruction::LShr) {
+    return std::nullopt;
+  }
+  auto *amount = llvm::dyn_cast<llvm::ConstantInt>(shift->getOperand(1));
+  if (amount == nullptr || amount->getZExtValue() != lo) {
+    return std::nullopt;
+  }
+  llvm::Value *source = stripValueCasts(shift->getOperand(0));
+  if (!source->getType()->isIntegerTy(64)) {
+    return std::nullopt;
+  }
+  return source;
+}
+
+struct ChannelAdd {
+  llvm::BinaryOperator *Add = nullptr;
+  llvm::Value *Value = nullptr;
+  std::set<llvm::Instruction *> Build;
+};
+
+std::optional<ChannelAdd> findChannelAdd(llvm::BasicBlock &block,
+                                         const LoopCounterChannel &channel,
+                                         uint64_t constant) {
+  std::optional<ChannelAdd> result;
+  for (llvm::Instruction &instruction : block) {
+    auto *add = llvm::dyn_cast<llvm::BinaryOperator>(&instruction);
+    if (add == nullptr || add->getOpcode() != llvm::Instruction::Add ||
+        !add->getType()->isIntegerTy(channel.TotalWidth)) {
+      continue;
+    }
+    for (unsigned swap = 0; swap < 2; ++swap) {
+      auto *amount =
+          llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1 - swap));
+      if (amount == nullptr || amount->getZExtValue() != constant) {
+        continue;
+      }
+      std::set<llvm::Instruction *> build;
+      if (!matchChannelValue(add->getOperand(swap), channel,
+                             /*allowZeroExtendedPrefix=*/false, build)) {
+        continue;
+      }
+      if (result.has_value()) {
+        return std::nullopt;
+      }
+      result = ChannelAdd{add, add->getOperand(swap), std::move(build)};
+    }
+  }
+  return result;
+}
+
+uint64_t widthMask(uint64_t width) {
+  return width >= 64 ? ~uint64_t{0} : ((uint64_t{1} << width) - 1);
+}
+
+bool matchGpChannel(llvm::BasicBlock &header, llvm::Value *compared,
+                    uint64_t initialGp, llvm::BasicBlock *&preheader,
+                    llvm::BasicBlock *&latch, LoopCounterChannel &channel,
+                    std::set<llvm::Instruction *> &build) {
+  static const uint64_t widths[] = {8, 16, 32, 64};
+  if (!collectCounterChannel(compared, header, channel, build, widths)) {
+    return false;
+  }
+  std::set<llvm::BasicBlock *> candidates;
+  for (const LoopCounterSegment &segment : channel.Segments) {
+    const uint64_t expected =
+        (initialGp >> segment.Lo) & widthMask(segment.Width);
+    for (unsigned index = 0; index < segment.Phi->getNumIncomingValues();
+         ++index) {
+      auto *constant = llvm::dyn_cast<llvm::ConstantInt>(
+          segment.Phi->getIncomingValue(index));
+      if (constant == nullptr ||
+          (constant->getZExtValue() & widthMask(segment.Width)) !=
+              expected) {
+        continue;
+      }
+      candidates.insert(segment.Phi->getIncomingBlock(index));
+    }
+  }
+  candidates.erase(&header);
+  if (candidates.size() != 1) {
+    return false;
+  }
+  preheader = *candidates.begin();
+  std::optional<llvm::BasicBlock *> commonLatch;
+  for (const LoopCounterSegment &segment : channel.Segments) {
+    const uint64_t expected =
+        (initialGp >> segment.Lo) & widthMask(segment.Width);
+    bool sawPreheader = false;
+    llvm::BasicBlock *other = nullptr;
+    for (unsigned index = 0; index < segment.Phi->getNumIncomingValues();
+         ++index) {
+      llvm::BasicBlock *block = segment.Phi->getIncomingBlock(index);
+      if (block == preheader) {
+        auto *constant = llvm::dyn_cast<llvm::ConstantInt>(
+            segment.Phi->getIncomingValue(index));
+        if (constant == nullptr ||
+            (constant->getZExtValue() & widthMask(segment.Width)) !=
+                expected) {
+          return false;
+        }
+        sawPreheader = true;
+      } else {
+        if (other != nullptr && other != block) {
+          return false;
+        }
+        other = block;
+      }
+    }
+    if (!sawPreheader || other == nullptr) {
+      return false;
+    }
+    if (!commonLatch.has_value()) {
+      commonLatch = other;
+    } else if (*commonLatch != other) {
+      return false;
+    }
+  }
+  if (!commonLatch.has_value()) {
+    return false;
+  }
+  latch = *commonLatch;
+  return latch != &header && latch != preheader;
+}
+
+bool matchGpLatch(llvm::BasicBlock &reg, llvm::BasicBlock &stack,
+                  llvm::BasicBlock &latch,
+                  const LoopCounterChannel &channel, llvm::Value *gpNext,
+                  std::vector<llvm::PHINode *> &latchPhis) {
+  for (const LoopCounterSegment &segment : channel.Segments) {
+    auto *latchPhi = llvm::dyn_cast<llvm::PHINode>(
+        stripValueCasts(segment.Phi->getIncomingValueForBlock(&latch)));
+    if (latchPhi == nullptr || latchPhi->getNumIncomingValues() != 2) {
+      return false;
+    }
+    bool regOk = false;
+    bool stackOk = false;
+    for (unsigned index = 0; index < latchPhi->getNumIncomingValues();
+         ++index) {
+      llvm::BasicBlock *block = latchPhi->getIncomingBlock(index);
+      llvm::Value *incoming = latchPhi->getIncomingValue(index);
+      if (block == &reg) {
+        if (!isSliceOfInteger(incoming, gpNext, segment.Lo,
+                              segment.Width)) {
+          return false;
+        }
+        regOk = true;
+      } else if (block == &stack) {
+        if (stripValueCasts(incoming) != segment.Phi) {
+          return false;
+        }
+        stackOk = true;
+      } else {
+        return false;
+      }
+    }
+    if (!regOk || !stackOk) {
+      return false;
+    }
+    latchPhis.push_back(latchPhi);
+  }
+  return true;
+}
+
+struct OvfChannelMatch {
+  LoopCounterChannel Channel;
+  llvm::Value *Value = nullptr;
+  llvm::BinaryOperator *Next = nullptr;
+  std::set<llvm::Instruction *> Build;
+};
+
+std::optional<OvfChannelMatch> validateOvfChannel(
+    llvm::Function &function, llvm::BasicBlock &reg,
+    llvm::BasicBlock &stack, llvm::BasicBlock &preheader,
+    llvm::BasicBlock &latch,
+    const NativeStackAddressAnalysis &stackAddresses, uint64_t fixedGp,
+    LoopCounterChannel channel, llvm::Value *value,
+    llvm::BinaryOperator *next, std::set<llvm::Instruction *> build) {
+  llvm::Value *initValue = nullptr;
+  for (const LoopCounterSegment &segment : channel.Segments) {
+    llvm::Value *preheaderIncoming = nullptr;
+    llvm::Value *latchIncoming = nullptr;
+    for (unsigned index = 0; index < segment.Phi->getNumIncomingValues();
+         ++index) {
+      llvm::BasicBlock *block = segment.Phi->getIncomingBlock(index);
+      if (block == &preheader) {
+        preheaderIncoming = segment.Phi->getIncomingValue(index);
+      } else if (block == &latch) {
+        latchIncoming = segment.Phi->getIncomingValue(index);
+      } else {
+        return std::nullopt;
+      }
+    }
+    if (preheaderIncoming == nullptr || latchIncoming == nullptr) {
+      return std::nullopt;
+    }
+    std::optional<llvm::Value *> source =
+        integerSliceSource(preheaderIncoming, segment.Lo, segment.Width);
+    if (!source || !(*source)->getType()->isIntegerTy(64) ||
+        !isSliceOfInteger(preheaderIncoming, *source, segment.Lo,
+                          segment.Width)) {
+      return std::nullopt;
+    }
+    if (initValue == nullptr) {
+      initValue = *source;
+    } else if (stripValueCasts(initValue) != stripValueCasts(*source)) {
+      return std::nullopt;
+    }
+    collectSliceInstructions(preheaderIncoming, build);
+  }
+  std::optional<NativeStackAddress> initialAddress =
+      stackAddresses.addressForIntegerValue(initValue);
+  if (!initialAddress ||
+      initialAddress->Kind != NativeStackAddressKind::EntryStackPointer ||
+      initialAddress->Offset < 8 || initialAddress->Offset % 8 != 0) {
+    return std::nullopt;
+  }
+  if (fixedGp < 6 && initialAddress->Offset != 8) {
+    return std::nullopt;
+  }
+  if (next == nullptr || next->getParent() != &stack ||
+      next->getType() != value->getType()) {
+    return std::nullopt;
+  }
+  bool nextOk = false;
+  for (unsigned swap = 0; swap < 2; ++swap) {
+    auto *amount =
+        llvm::dyn_cast<llvm::ConstantInt>(next->getOperand(1 - swap));
+    if (amount != nullptr && amount->getZExtValue() == 8 &&
+        next->getOperand(swap) == value) {
+      nextOk = true;
+    }
+  }
+  if (!nextOk) {
+    return std::nullopt;
+  }
+
+  std::vector<llvm::PHINode *> latchPhis;
+  for (const LoopCounterSegment &segment : channel.Segments) {
+    auto *latchPhi = llvm::dyn_cast<llvm::PHINode>(
+        stripValueCasts(segment.Phi->getIncomingValueForBlock(&latch)));
+    if (latchPhi == nullptr || latchPhi->getNumIncomingValues() != 2) {
+      return std::nullopt;
+    }
+    bool regOk = false;
+    bool stackOk = false;
+    for (unsigned index = 0; index < latchPhi->getNumIncomingValues();
+         ++index) {
+      llvm::BasicBlock *block = latchPhi->getIncomingBlock(index);
+      llvm::Value *incoming = latchPhi->getIncomingValue(index);
+      if (block == &reg) {
+        if (stripValueCasts(incoming) != segment.Phi) {
+          return std::nullopt;
+        }
+        regOk = true;
+      } else if (block == &stack) {
+        if (!isSliceOfInteger(incoming, next, segment.Lo,
+                              segment.Width)) {
+          return std::nullopt;
+        }
+        collectSliceInstructions(incoming, build);
+        stackOk = true;
+      } else {
+        return std::nullopt;
+      }
+    }
+    if (!regOk || !stackOk) {
+      return std::nullopt;
+    }
+    latchPhis.push_back(latchPhi);
+  }
+
+  initializeChannelFamilies(function, channel, latchPhis);
+  return OvfChannelMatch{std::move(channel), value, next, std::move(build)};
+}
+
+std::vector<OvfChannelMatch> collectOvfChannelMatches(
+    llvm::Function &function, llvm::BasicBlock &header,
+    llvm::BasicBlock &reg, llvm::BasicBlock &stack,
+    llvm::BasicBlock &preheader, llvm::BasicBlock &latch,
+    const NativeStackAddressAnalysis &stackAddresses, uint64_t fixedGp) {
+  std::vector<OvfChannelMatch> matches;
+  for (llvm::PHINode &phi : header.phis()) {
+    if (!phi.getType()->isIntegerTy(64) ||
+        phi.getNumIncomingValues() != 2) {
+      continue;
+    }
+    LoopCounterChannel channel;
+    channel.Segments.push_back(LoopCounterSegment{&phi, 0, 64});
+    channel.TotalWidth = 64;
+    channel.FullReassembly = &phi;
+    std::optional<ChannelAdd> next = findChannelAdd(stack, channel, 8);
+    if (!next.has_value()) {
+      continue;
+    }
+    std::optional<OvfChannelMatch> match = validateOvfChannel(
+        function, reg, stack, preheader, latch, stackAddresses, fixedGp,
+        channel, next->Value, next->Add, std::move(next->Build));
+    if (match.has_value()) {
+      matches.push_back(std::move(*match));
+    }
+  }
+
+  static const uint64_t ovfWidths[] = {64};
+  for (llvm::Instruction &instruction : stack) {
+    auto *add = llvm::dyn_cast<llvm::BinaryOperator>(&instruction);
+    if (add == nullptr || add->getOpcode() != llvm::Instruction::Add ||
+        !add->getType()->isIntegerTy(64)) {
+      continue;
+    }
+    for (unsigned swap = 0; swap < 2; ++swap) {
+      auto *amount =
+          llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1 - swap));
+      if (amount == nullptr || amount->getZExtValue() != 8) {
+        continue;
+      }
+      llvm::Value *value = add->getOperand(swap);
+      std::set<llvm::Instruction *> build;
+      LoopCounterChannel channel;
+      if (!collectCounterChannel(value, header, channel, build,
+                                 ovfWidths) ||
+          channel.Segments.size() == 1) {
+        continue;
+      }
+      bool duplicate = false;
+      for (const OvfChannelMatch &existing : matches) {
+        if (existing.Next == add && existing.Value == value) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (duplicate) {
+        continue;
+      }
+      std::optional<OvfChannelMatch> match = validateOvfChannel(
+          function, reg, stack, preheader, latch, stackAddresses, fixedGp,
+          std::move(channel), value, add, std::move(build));
+      if (match.has_value()) {
+        matches.push_back(std::move(*match));
+      }
+    }
+  }
+  return matches;
+}
+
+struct PromotedLoopLoads {
+  std::vector<llvm::LoadInst *> Loads;
+  std::set<llvm::Instruction *> Build;
+};
+
+std::optional<PromotedLoopLoads> matchSharedJoinLoads(
+    llvm::BasicBlock &join, llvm::BasicBlock &reg, llvm::BasicBlock &stack,
+    llvm::Value *regAddress, const LoopCounterChannel &ovfChannel,
+    llvm::Value *ovfReassembly) {
+  llvm::LoadInst *joinLoad = nullptr;
+  llvm::IntToPtrInst *joinIntToPtr = nullptr;
+  std::set<llvm::Instruction *> joinBuild;
+  for (llvm::Instruction &instruction : join) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load == nullptr || !isFoldableVaArgLoadType(load->getType())) {
+      continue;
+    }
+    auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(
+        load->getPointerOperand()->stripPointerCasts());
+    if (intToPtr == nullptr ||
+        !intToPtr->getOperand(0)->getType()->isIntegerTy(64)) {
+      continue;
+    }
+    std::set<llvm::Instruction *> build;
+    if (!matchSplitAddress(intToPtr->getOperand(0), join, reg, stack,
+                           regAddress, ovfChannel, ovfReassembly, build)) {
+      continue;
+    }
+    if (joinLoad != nullptr) {
+      return std::nullopt;
+    }
+    joinLoad = load;
+    joinBuild = std::move(build);
+    joinIntToPtr = intToPtr;
+  }
+  if (joinLoad == nullptr || joinIntToPtr == nullptr ||
+      !joinIntToPtr->hasOneUse() ||
+      joinIntToPtr->user_back() != joinLoad) {
+    return std::nullopt;
+  }
+  joinBuild.insert(joinIntToPtr);
+  return PromotedLoopLoads{{joinLoad}, std::move(joinBuild)};
+}
+
+std::optional<PromotedLoopLoads> matchTailDuplicatedLoads(
+    llvm::BasicBlock &reg, llvm::BasicBlock &stack, llvm::Value *regAddress,
+    const LoopCounterChannel &ovfChannel, llvm::Value *ovfReassembly) {
+  llvm::LoadInst *regLoad = nullptr;
+  llvm::IntToPtrInst *regIntToPtr = nullptr;
+  for (llvm::Instruction &instruction : reg) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load == nullptr || !isFoldableVaArgLoadType(load->getType())) {
+      continue;
+    }
+    auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(
+        load->getPointerOperand()->stripPointerCasts());
+    if (intToPtr == nullptr ||
+        !intToPtr->getOperand(0)->getType()->isIntegerTy(64) ||
+        stripValueCasts(intToPtr->getOperand(0)) != regAddress) {
+      continue;
+    }
+    if (regLoad != nullptr) {
+      return std::nullopt;
+    }
+    regLoad = load;
+    regIntToPtr = intToPtr;
+  }
+  if (regLoad == nullptr || regIntToPtr == nullptr ||
+      !regIntToPtr->hasOneUse() ||
+      regIntToPtr->user_back() != regLoad) {
+    return std::nullopt;
+  }
+
+  llvm::LoadInst *stackLoad = nullptr;
+  llvm::IntToPtrInst *stackIntToPtr = nullptr;
+  std::set<llvm::Instruction *> stackBuild;
+  for (llvm::Instruction &instruction : stack) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load == nullptr || load->getType() != regLoad->getType()) {
+      continue;
+    }
+    auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(
+        load->getPointerOperand()->stripPointerCasts());
+    if (intToPtr == nullptr ||
+        !intToPtr->getOperand(0)->getType()->isIntegerTy(64)) {
+      continue;
+    }
+    std::set<llvm::Instruction *> build;
+    if (!isSliceOfChannel(intToPtr->getOperand(0), ovfChannel, ovfReassembly,
+                          0, 64, build)) {
+      continue;
+    }
+    if (stackLoad != nullptr) {
+      return std::nullopt;
+    }
+    stackLoad = load;
+    stackIntToPtr = intToPtr;
+    stackBuild = std::move(build);
+  }
+  if (stackLoad == nullptr || stackIntToPtr == nullptr ||
+      !stackIntToPtr->hasOneUse() ||
+      stackIntToPtr->user_back() != stackLoad) {
+    return std::nullopt;
+  }
+  stackBuild.insert(regIntToPtr);
+  stackBuild.insert(stackIntToPtr);
+  return PromotedLoopLoads{{regLoad, stackLoad}, std::move(stackBuild)};
+}
+
+bool valueMatchesGpChannel(llvm::Value *value,
+                           const LoopCounterChannel &channel,
+                           std::set<llvm::Instruction *> &build) {
+  if (channel.isSingle() && channel.familyContains(0, value)) {
+    return true;
+  }
+  return matchChannelValue(value, channel, /*allowZeroExtendedPrefix=*/true,
+                           build);
+}
+
+bool valueMatchesOvfChannel(llvm::Value *value,
+                            const LoopCounterChannel &channel,
+                            std::set<llvm::Instruction *> &build) {
+  if (channel.isSingle() && channel.familyContains(0, value)) {
+    return true;
+  }
+  if (!value->getType()->isIntegerTy(64)) {
+    return false;
+  }
+  return matchChannelValue(value, channel, /*allowZeroExtendedPrefix=*/false,
+                           build);
+}
+
+struct PromotedLoopWritebacks {
+  std::vector<llvm::StoreInst *> Stores;
+  std::set<llvm::StoreInst *> OverflowStores;
+  std::set<llvm::Instruction *> GpBuild;
+  std::set<llvm::Instruction *> OvfBuild;
+};
+
+std::optional<PromotedLoopWritebacks> collectPromotedLoopWritebacks(
+    llvm::Function &function, llvm::AllocaInst *frame, uint64_t vaListOffset,
+    const LoopCounterChannel &gpChannel,
+    const LoopCounterChannel &ovfChannel, llvm::LoadInst *regSaveLoad) {
+  PromotedLoopWritebacks result;
+  const uint64_t rangeEnd = vaListOffset + VaListSize;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      std::optional<uint64_t> offset =
+          frameOffsetInRange(store->getPointerOperand(), frame,
+                             vaListOffset, rangeEnd);
+      if (!offset.has_value()) {
+        continue;
+      }
+      if (*offset == vaListOffset) {
+        std::set<llvm::Instruction *> build;
+        if (!valueMatchesGpChannel(store->getValueOperand(), gpChannel,
+                                   build)) {
+          return std::nullopt;
+        }
+        result.GpBuild.insert(build.begin(), build.end());
+        result.Stores.push_back(store);
+      } else if (*offset == vaListOffset + 8) {
+        std::set<llvm::Instruction *> build;
+        if (!valueMatchesOvfChannel(store->getValueOperand(), ovfChannel,
+                                    build)) {
+          return std::nullopt;
+        }
+        result.OvfBuild.insert(build.begin(), build.end());
+        result.Stores.push_back(store);
+        result.OverflowStores.insert(store);
+      } else {
+        return std::nullopt;
+      }
+      continue;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+      if (!frameOffsetInRange(load->getPointerOperand(), frame, vaListOffset,
+                              rangeEnd)
+               .has_value()) {
+        continue;
+      }
+      if (regSaveLoad != nullptr && load == regSaveLoad) {
+        continue;
+      }
+      return std::nullopt;
+    }
+    if (auto *vaArg = llvm::dyn_cast<llvm::VAArgInst>(&instruction)) {
+      if (frameOffsetInRange(vaArg->getPointerOperand(), frame, vaListOffset,
+                             rangeEnd)
+              .has_value()) {
+        return std::nullopt;
+      }
+    }
+  }
+  return result;
+}
+
+void eraseDeadInstructions(llvm::ArrayRef<llvm::Value *> values) {
+  std::set<llvm::Instruction *> dead;
+  for (llvm::Value *value : values) {
+    if (auto *instruction = llvm::dyn_cast<llvm::Instruction>(value)) {
+      dead.insert(instruction);
+    }
+  }
+  // 只删除彼此闭合的死子图：只要还有子图外的使用者就保留。调用方已在
+  // 匹配阶段验证过 family 没有逃逸使用，这里再做一次防御性收窄。
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (auto it = dead.begin(); it != dead.end();) {
+      bool usedOutside = false;
+      for (llvm::User *user : (*it)->users()) {
+        auto *userInstruction = llvm::dyn_cast<llvm::Instruction>(user);
+        if (userInstruction == nullptr ||
+            dead.count(userInstruction) == 0) {
+          usedOutside = true;
+          break;
+        }
+      }
+      if (usedOutside) {
+        it = dead.erase(it);
+        changed = true;
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (dead.empty()) {
+    return;
+  }
+
+  llvm::SmallVector<llvm::Instruction *, 32> operands;
+  for (llvm::Instruction *instruction : dead) {
+    for (llvm::Use &operand : instruction->operands()) {
+      auto *operandInstruction =
+          llvm::dyn_cast<llvm::Instruction>(operand.get());
+      if (operandInstruction != nullptr &&
+          dead.count(operandInstruction) == 0) {
+        operands.push_back(operandInstruction);
+      }
+    }
+  }
+  for (llvm::Instruction *instruction : dead) {
+    instruction->dropAllReferences();
+  }
+  for (llvm::Instruction *instruction : dead) {
+    instruction->eraseFromParent();
+  }
+  for (llvm::Instruction *instruction : operands) {
+    if (instruction->getParent() != nullptr && instruction->use_empty() &&
+        llvm::isInstructionTriviallyDead(instruction)) {
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(instruction);
+    }
+  }
+}
+
+uint64_t foldRegisterPromotedVaArgLoops(llvm::Function &function) {
+  std::optional<NativeVarArgInfo> info = nativeVarArgInfo(function);
+  if (!info.has_value() || info->FixedGp > 6) {
+    return 0;
+  }
+  llvm::Module *module = function.getParent();
+  if (module == nullptr) {
+    return 0;
+  }
+
+  llvm::CallBase *vaStartCall = nullptr;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (!isVaStartCall(instruction)) {
+      continue;
+    }
+    if (vaStartCall != nullptr) {
+      return 0;
+    }
+    vaStartCall = llvm::cast<llvm::CallBase>(&instruction);
+  }
+  if (vaStartCall == nullptr || vaStartCall->arg_empty()) {
+    return 0;
+  }
+  llvm::Value *apPtr = vaStartCall->getArgOperand(0);
+  std::optional<std::pair<llvm::AllocaInst *, uint64_t>> apSlot =
+      frameSlot(apPtr);
+  if (!apSlot || apSlot->second != info->VaListOffset) {
+    return 0;
+  }
+  llvm::AllocaInst *frame = apSlot->first;
+
+  llvm::GlobalVariable *rsp = findNativeStackPointerGlobal(*module, "RSP");
+  if (rsp == nullptr) {
+    return 0;
+  }
+  NativeStackAddressAnalysis stackAddresses(function, rsp, "RSP");
+  llvm::DominatorTree dominatorTree(function);
+
+  const uint64_t initialGp = 8 * info->FixedGp;
+
+  for (llvm::BasicBlock &header : function) {
+    auto *branch =
+        llvm::dyn_cast<llvm::BranchInst>(header.getTerminator());
+    if (branch == nullptr || !branch->isConditional()) {
+      continue;
+    }
+    auto *compare =
+        llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition());
+    if (compare == nullptr) {
+      continue;
+    }
+    llvm::Value *compared = nullptr;
+    bool isUlt = false;
+    if (compare->getPredicate() == llvm::CmpInst::ICMP_ULT) {
+      auto *limit =
+          llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(1));
+      if (limit != nullptr && limit->getZExtValue() == GpSaveAreaSize) {
+        compared = compare->getOperand(0);
+        isUlt = true;
+      }
+    } else if (compare->getPredicate() == llvm::CmpInst::ICMP_UGT) {
+      auto *limit =
+          llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(1));
+      if (limit != nullptr &&
+          limit->getZExtValue() == GpSaveAreaSize - 1) {
+        compared = compare->getOperand(0);
+        isUlt = false;
+      }
+    }
+    if (compared == nullptr) {
+      continue;
+    }
+    llvm::BasicBlock *reg = nullptr;
+    llvm::BasicBlock *stack = nullptr;
+    if (isUlt) {
+      reg = branch->getSuccessor(0);
+      stack = branch->getSuccessor(1);
+    } else {
+      stack = branch->getSuccessor(0);
+      reg = branch->getSuccessor(1);
+    }
+    if (reg == nullptr || stack == nullptr || reg == stack ||
+        reg->getSinglePredecessor() != &header ||
+        stack->getSinglePredecessor() != &header) {
+      continue;
+    }
+    if (!dominatorTree.dominates(vaStartCall->getParent(), &header)) {
+      continue;
+    }
+
+    LoopCounterChannel gpChannel;
+    std::set<llvm::Instruction *> gpHeaderBuild;
+    llvm::BasicBlock *preheader = nullptr;
+    llvm::BasicBlock *latch = nullptr;
+    if (!matchGpChannel(header, compared, initialGp, preheader, latch,
+                        gpChannel, gpHeaderBuild)) {
+      continue;
+    }
+    if (preheader == nullptr || latch == nullptr || latch == &header ||
+        latch == reg || latch == stack ||
+        !dominatorTree.dominates(preheader, &header)) {
+      continue;
+    }
+
+    std::optional<ChannelAdd> gpAdd =
+        findChannelAdd(*reg, gpChannel, 8);
+    if (!gpAdd.has_value()) {
+      continue;
+    }
+    std::vector<llvm::PHINode *> gpLatchPhis;
+    if (!matchGpLatch(*reg, *stack, *latch, gpChannel, gpAdd->Add,
+                      gpLatchPhis)) {
+      continue;
+    }
+    initializeChannelFamilies(function, gpChannel, gpLatchPhis);
+
+    std::optional<RegisterSaveAddress> regSave = findRegisterSaveAddress(
+        *reg, frame, info->SaveAreaOffset, info->VaListOffset,
+        gpAdd->Value, *vaStartCall, dominatorTree);
+    if (!regSave.has_value()) {
+      continue;
+    }
+
+    std::vector<OvfChannelMatch> ovfMatches = collectOvfChannelMatches(
+        function, header, *reg, *stack, *preheader, *latch, stackAddresses,
+        info->FixedGp);
+    if (ovfMatches.empty()) {
+      continue;
+    }
+
+    for (OvfChannelMatch &ovfMatch : ovfMatches) {
+      std::optional<PromotedLoopLoads> loads;
+      auto *regTerminator =
+          llvm::dyn_cast<llvm::BranchInst>(reg->getTerminator());
+      auto *stackTerminator =
+          llvm::dyn_cast<llvm::BranchInst>(stack->getTerminator());
+      if (regTerminator != nullptr && !regTerminator->isConditional() &&
+          stackTerminator != nullptr &&
+          !stackTerminator->isConditional() &&
+          regTerminator->getSuccessor(0) ==
+              stackTerminator->getSuccessor(0)) {
+        llvm::BasicBlock *join = regTerminator->getSuccessor(0);
+        loads = matchSharedJoinLoads(*join, *reg, *stack, regSave->Add,
+                                     ovfMatch.Channel, ovfMatch.Value);
+      }
+      if (!loads.has_value()) {
+        loads = matchTailDuplicatedLoads(*reg, *stack, regSave->Add,
+                                         ovfMatch.Channel, ovfMatch.Value);
+      }
+      if (!loads.has_value() || loads->Loads.empty()) {
+        continue;
+      }
+
+      std::optional<PromotedLoopWritebacks> writebacks =
+          collectPromotedLoopWritebacks(
+              function, frame, info->VaListOffset, gpChannel,
+              ovfMatch.Channel, regSave->RegSaveLoad);
+      if (!writebacks.has_value()) {
+        continue;
+      }
+
+      std::set<llvm::Value *> ovfFamily;
+      for (const std::set<llvm::Value *> &family :
+           ovfMatch.Channel.Families) {
+        ovfFamily.insert(family.begin(), family.end());
+      }
+      for (llvm::Instruction *instruction : ovfMatch.Build) {
+        ovfFamily.insert(instruction);
+      }
+      ovfFamily.insert(ovfMatch.Value);
+      ovfFamily.insert(ovfMatch.Next);
+
+      bool escaped = false;
+      for (llvm::User *user : regSave->Add->users()) {
+        auto *instruction = llvm::dyn_cast<llvm::Instruction>(user);
+        if (instruction == nullptr ||
+            loads->Build.count(instruction) == 0) {
+          escaped = true;
+          break;
+        }
+      }
+      if (escaped) {
+        continue;
+      }
+      if (regSave->RegSaveLoad != nullptr) {
+        for (llvm::User *user : regSave->RegSaveLoad->users()) {
+          if (user != regSave->Add) {
+            escaped = true;
+            break;
+          }
+        }
+      }
+      if (escaped) {
+        continue;
+      }
+      for (llvm::Value *value : ovfFamily) {
+        for (llvm::User *user : value->users()) {
+          auto *instruction = llvm::dyn_cast<llvm::Instruction>(user);
+          if (instruction == nullptr) {
+            escaped = true;
+            break;
+          }
+          if (auto *phi = llvm::dyn_cast<llvm::PHINode>(instruction);
+              phi != nullptr && ovfFamily.count(phi) != 0) {
+            continue;
+          }
+          if (ovfMatch.Build.count(instruction) != 0 ||
+              writebacks->OvfBuild.count(instruction) != 0 ||
+              instruction == ovfMatch.Next ||
+              loads->Build.count(instruction) != 0) {
+            continue;
+          }
+          if (auto *store =
+                  llvm::dyn_cast<llvm::StoreInst>(instruction);
+              store != nullptr &&
+              writebacks->OverflowStores.count(store) != 0) {
+            continue;
+          }
+          escaped = true;
+          break;
+        }
+        if (escaped) {
+          break;
+        }
+      }
+      if (escaped) {
+        continue;
+      }
+
+      for (llvm::LoadInst *load : loads->Loads) {
+        llvm::IRBuilder<> builder(load);
+        llvm::Value *vaList = apPtr;
+        if (!vaList->getType()->isPointerTy()) {
+          vaList = builder.CreateIntToPtr(
+              vaList, llvm::PointerType::get(function.getContext(), 0),
+              "notdec.va_arg.ap");
+        }
+        llvm::Value *value =
+            builder.CreateVAArg(vaList, load->getType(), "notdec.va_arg");
+        load->replaceAllUsesWith(value);
+        load->eraseFromParent();
+      }
+      for (llvm::StoreInst *store : writebacks->Stores) {
+        if (store->getParent() != nullptr) {
+          store->eraseFromParent();
+        }
+      }
+
+      std::vector<llvm::Value *> cleanup;
+      cleanup.insert(cleanup.end(), loads->Build.begin(),
+                     loads->Build.end());
+      cleanup.insert(cleanup.end(), ovfMatch.Build.begin(),
+                     ovfMatch.Build.end());
+      cleanup.insert(cleanup.end(), ovfFamily.begin(), ovfFamily.end());
+      cleanup.insert(cleanup.end(), writebacks->GpBuild.begin(),
+                     writebacks->GpBuild.end());
+      cleanup.insert(cleanup.end(), writebacks->OvfBuild.begin(),
+                     writebacks->OvfBuild.end());
+      cleanup.push_back(regSave->Add);
+      if (regSave->RegSaveLoad != nullptr) {
+        cleanup.push_back(regSave->RegSaveLoad);
+      }
+      eraseDeadInstructions(cleanup);
+      return loads->Loads.size();
+    }
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2c：GCC O3 完全展开的溢出 va_arg 线性链。每个块只做一条
+// EntrySP + off 的 load，并把 EntrySP + off + 8 写回 overflow_arg_area。
+// ---------------------------------------------------------------------------
+
+struct UnrolledOverflowStep {
+  llvm::BasicBlock *Block = nullptr;
+  llvm::LoadInst *Load = nullptr;
+  llvm::StoreInst *Store = nullptr;
+};
+
+std::optional<int64_t>
+entryStackOffsetOfPointer(llvm::Value *pointer,
+                          const NativeStackAddressAnalysis &stackAddresses) {
+  std::optional<NativeStackAddress> address =
+      stackAddresses.addressForPointer(pointer);
+  if (!address.has_value() ||
+      address->Kind != NativeStackAddressKind::EntryStackPointer) {
+    return std::nullopt;
+  }
+  return address->Offset;
+}
+
+std::optional<int64_t>
+entryStackOffsetOfInteger(llvm::Value *value,
+                          const NativeStackAddressAnalysis &stackAddresses) {
+  std::optional<NativeStackAddress> address =
+      stackAddresses.addressForIntegerValue(value);
+  if (!address.has_value() ||
+      address->Kind != NativeStackAddressKind::EntryStackPointer) {
+    return std::nullopt;
+  }
+  return address->Offset;
+}
+
+bool findLoadAtEntryStackOffset(
+    llvm::BasicBlock &block, int64_t offset,
+    const NativeStackAddressAnalysis &stackAddresses,
+    llvm::LoadInst *&result) {
+  result = nullptr;
+  for (llvm::Instruction &instruction : block) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load == nullptr || !isFoldableVaArgLoadType(load->getType())) {
+      continue;
+    }
+    std::optional<int64_t> address =
+        entryStackOffsetOfPointer(load->getPointerOperand(),
+                                  stackAddresses);
+    if (!address.has_value() || *address != offset) {
+      continue;
+    }
+    if (result != nullptr) {
+      result = nullptr;
+      return false;
+    }
+    result = load;
+  }
+  return result != nullptr;
+}
+
+bool findOverflowStoreAtEntryStackOffset(
+    llvm::BasicBlock &block, llvm::AllocaInst *frame,
+    uint64_t overflowFieldOffset, int64_t offset,
+    const NativeStackAddressAnalysis &stackAddresses,
+    llvm::StoreInst *&result) {
+  result = nullptr;
+  for (llvm::Instruction &instruction : block) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+    if (store == nullptr) {
+      continue;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+        frameSlot(store->getPointerOperand());
+    if (!slot || slot->first != frame ||
+        slot->second != overflowFieldOffset) {
+      continue;
+    }
+    std::optional<int64_t> address =
+        entryStackOffsetOfInteger(store->getValueOperand(),
+                                  stackAddresses);
+    if (!address.has_value() || *address != offset) {
+      continue;
+    }
+    if (result != nullptr) {
+      result = nullptr;
+      return false;
+    }
+    result = store;
+  }
+  return result != nullptr;
+}
+
+bool matchUnrolledOverflowStep(
+    llvm::BasicBlock &block, llvm::AllocaInst *frame,
+    uint64_t overflowFieldOffset, int64_t loadOffset,
+    int64_t storeOffset, const NativeStackAddressAnalysis &stackAddresses,
+    UnrolledOverflowStep &step) {
+  llvm::LoadInst *load = nullptr;
+  if (!findLoadAtEntryStackOffset(block, loadOffset, stackAddresses,
+                                  load)) {
+    return false;
+  }
+  llvm::StoreInst *store = nullptr;
+  if (!findOverflowStoreAtEntryStackOffset(
+          block, frame, overflowFieldOffset, storeOffset,
+          stackAddresses, store)) {
+    return false;
+  }
+  step = UnrolledOverflowStep{&block, load, store};
+  return true;
+}
+
+bool blockHasLowerEntryStackLoad(
+    llvm::BasicBlock &block, int64_t baseOffset,
+    const NativeStackAddressAnalysis &stackAddresses) {
+  for (llvm::Instruction &instruction : block) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load == nullptr) {
+      continue;
+    }
+    std::optional<int64_t> offset =
+        entryStackOffsetOfPointer(load->getPointerOperand(),
+                                  stackAddresses);
+    if (offset.has_value() && *offset >= 8 && *offset < baseOffset) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uint64_t foldUnrolledOverflowVaArgChains(llvm::Function &function) {
+  std::optional<NativeVarArgInfo> info = nativeVarArgInfo(function);
+  if (!info.has_value() || info->FixedGp > 6) {
+    return 0;
+  }
+  llvm::Module *module = function.getParent();
+  if (module == nullptr) {
+    return 0;
+  }
+
+  llvm::CallBase *vaStartCall = nullptr;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (!isVaStartCall(instruction)) {
+      continue;
+    }
+    if (vaStartCall != nullptr) {
+      return 0;
+    }
+    vaStartCall = llvm::cast<llvm::CallBase>(&instruction);
+  }
+  if (vaStartCall == nullptr || vaStartCall->arg_empty()) {
+    return 0;
+  }
+  llvm::Value *apPtr = vaStartCall->getArgOperand(0);
+  std::optional<std::pair<llvm::AllocaInst *, uint64_t>> apSlot =
+      frameSlot(apPtr);
+  if (!apSlot || apSlot->second != info->VaListOffset) {
+    return 0;
+  }
+  llvm::AllocaInst *frame = apSlot->first;
+
+  llvm::GlobalVariable *rsp = findNativeStackPointerGlobal(*module, "RSP");
+  if (rsp == nullptr) {
+    return 0;
+  }
+  NativeStackAddressAnalysis stackAddresses(function, rsp, "RSP");
+
+  const uint64_t neededGpVaArgs =
+      info->FixedGp >= 6 ? 0 : 6 - info->FixedGp;
+  std::vector<llvm::VAArgInst *> existingVaArgs;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *vaArg = llvm::dyn_cast<llvm::VAArgInst>(&instruction);
+    if (vaArg == nullptr) {
+      continue;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+        frameSlot(vaArg->getPointerOperand());
+    if (slot && slot->first == frame &&
+        slot->second == info->VaListOffset) {
+      existingVaArgs.push_back(vaArg);
+    }
+  }
+  if (existingVaArgs.size() != neededGpVaArgs) {
+    return 0;
+  }
+
+  llvm::BasicBlock *previousBoundary = vaStartCall->getParent();
+  if (neededGpVaArgs > 0) {
+    std::vector<llvm::VAArgInst *> ordered;
+    std::set<llvm::VAArgInst *> used;
+    llvm::BasicBlock *current = vaStartCall->getParent();
+    for (uint64_t index = 0; index < neededGpVaArgs; ++index) {
+      llvm::VAArgInst *found = nullptr;
+      for (llvm::BasicBlock &block : function) {
+        if (index == 0 && &block != current) {
+          continue;
+        }
+        if (index > 0 && block.getSinglePredecessor() != current) {
+          continue;
+        }
+        for (llvm::Instruction &instruction : block) {
+          auto *vaArg = llvm::dyn_cast<llvm::VAArgInst>(&instruction);
+          if (vaArg == nullptr || used.count(vaArg) != 0) {
+            continue;
+          }
+          std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+              frameSlot(vaArg->getPointerOperand());
+          if (!slot || slot->first != frame ||
+              slot->second != info->VaListOffset) {
+            continue;
+          }
+          if (found != nullptr) {
+            return 0;
+          }
+          found = vaArg;
+        }
+      }
+      if (found == nullptr) {
+        return 0;
+      }
+      ordered.push_back(found);
+      used.insert(found);
+      current = found->getParent();
+    }
+    if (ordered.size() != existingVaArgs.size()) {
+      return 0;
+    }
+    previousBoundary = current;
+  }
+
+  const uint64_t overflowFieldOffset = info->VaListOffset + 8;
+  const uint64_t rangeEnd = info->VaListOffset + VaListSize;
+  std::vector<llvm::StoreInst *> overflowStores;
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      std::optional<uint64_t> offset =
+          frameOffsetInRange(store->getPointerOperand(), frame,
+                             info->VaListOffset, rangeEnd);
+      if (!offset.has_value()) {
+        continue;
+      }
+      if (*offset != overflowFieldOffset) {
+        return 0;
+      }
+      std::optional<int64_t> target =
+          entryStackOffsetOfInteger(store->getValueOperand(),
+                                    stackAddresses);
+      if (!target.has_value() || *target < 16 || *target % 8 != 0) {
+        return 0;
+      }
+      overflowStores.push_back(store);
+      continue;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+      if (frameOffsetInRange(load->getPointerOperand(), frame,
+                             info->VaListOffset, rangeEnd)
+              .has_value()) {
+        return 0;
+      }
+    }
+  }
+  if (overflowStores.empty()) {
+    return 0;
+  }
+
+  std::vector<UnrolledOverflowStep> steps;
+  int64_t baseOffset = 0;
+  bool peeledFirstStep = false;
+
+  // C1：从最后一条既有 GP va_arg 的后继块开始，该块同时有 L0 与 S0。
+  std::vector<UnrolledOverflowStep> c1Candidates;
+  for (llvm::BasicBlock *successor : llvm::successors(previousBoundary)) {
+    if (successor->getSinglePredecessor() != previousBoundary) {
+      continue;
+    }
+    for (llvm::Instruction &instruction : *successor) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      if (store == nullptr) {
+        continue;
+      }
+      std::optional<std::pair<llvm::AllocaInst *, uint64_t>> slot =
+          frameSlot(store->getPointerOperand());
+      if (!slot || slot->first != frame ||
+          slot->second != overflowFieldOffset) {
+        continue;
+      }
+      std::optional<int64_t> target =
+          entryStackOffsetOfInteger(store->getValueOperand(),
+                                    stackAddresses);
+      if (!target.has_value() || *target < 16 || *target % 8 != 0) {
+        continue;
+      }
+      int64_t candidateBase = *target - 8;
+      if (info->FixedGp < 6 && candidateBase != 8) {
+        continue;
+      }
+      if (neededGpVaArgs == 0 &&
+          blockHasLowerEntryStackLoad(*vaStartCall->getParent(),
+                                      candidateBase, stackAddresses)) {
+        continue;
+      }
+      llvm::LoadInst *load = nullptr;
+      if (!findLoadAtEntryStackOffset(*successor, candidateBase,
+                                      stackAddresses, load)) {
+        continue;
+      }
+      c1Candidates.push_back(
+          UnrolledOverflowStep{successor, load, store});
+    }
+  }
+  if (c1Candidates.size() > 1) {
+    return 0;
+  }
+  if (c1Candidates.size() == 1) {
+    steps.push_back(c1Candidates.front());
+    baseOffset = *entryStackOffsetOfPointer(
+        steps.front().Load->getPointerOperand(), stackAddresses);
+  } else {
+    // C2：va_start 块里剥离了第 0 步（该步的 va_list+8 写已被 va_start
+    // 改写删除），L0 位于 va_start 之前。
+    if (neededGpVaArgs != 0) {
+      return 0;
+    }
+    std::vector<llvm::LoadInst *> firstLoads;
+    for (llvm::Instruction &instruction :
+         *vaStartCall->getParent()) {
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+      if (load == nullptr || !isFoldableVaArgLoadType(load->getType())) {
+        continue;
+      }
+      std::optional<int64_t> offset =
+          entryStackOffsetOfPointer(load->getPointerOperand(),
+                                    stackAddresses);
+      if (offset.has_value() && *offset >= 8 && *offset % 8 == 0) {
+        firstLoads.push_back(load);
+      }
+    }
+    if (firstLoads.size() != 1) {
+      return 0;
+    }
+    llvm::LoadInst *firstLoad = firstLoads.front();
+    baseOffset = *entryStackOffsetOfPointer(
+        firstLoad->getPointerOperand(), stackAddresses);
+    steps.push_back(
+        UnrolledOverflowStep{vaStartCall->getParent(), firstLoad, nullptr});
+
+    std::vector<UnrolledOverflowStep> secondCandidates;
+    for (llvm::BasicBlock *successor :
+         llvm::successors(vaStartCall->getParent())) {
+      if (successor->getSinglePredecessor() !=
+          vaStartCall->getParent()) {
+        continue;
+      }
+      UnrolledOverflowStep step;
+      if (matchUnrolledOverflowStep(
+              *successor, frame, overflowFieldOffset, baseOffset + 8,
+              baseOffset + 16, stackAddresses, step)) {
+        secondCandidates.push_back(step);
+      }
+    }
+    if (secondCandidates.size() != 1) {
+      return 0;
+    }
+    steps.push_back(secondCandidates.front());
+    peeledFirstStep = true;
+  }
+
+  // 单前驱链向后延伸：B_k 读 EntrySP + (base + 8k)，写 EntrySP + (base + 8(k+1))。
+  uint64_t stepIndex = steps.size();
+  while (true) {
+    llvm::BasicBlock *previous = steps.back().Block;
+    std::vector<UnrolledOverflowStep> candidates;
+    for (llvm::BasicBlock *successor : llvm::successors(previous)) {
+      if (successor->getSinglePredecessor() != previous) {
+        continue;
+      }
+      UnrolledOverflowStep step;
+      if (matchUnrolledOverflowStep(
+              *successor, frame, overflowFieldOffset,
+              baseOffset + static_cast<int64_t>(8 * stepIndex),
+              baseOffset + static_cast<int64_t>(8 * (stepIndex + 1)),
+              stackAddresses, step)) {
+        candidates.push_back(step);
+      }
+    }
+    if (candidates.empty()) {
+      break;
+    }
+    if (candidates.size() != 1) {
+      return 0;
+    }
+    steps.push_back(candidates.front());
+    ++stepIndex;
+  }
+
+  std::set<llvm::StoreInst *> chainStores;
+  std::set<llvm::LoadInst *> chainLoads;
+  for (const UnrolledOverflowStep &step : steps) {
+    if (step.Store != nullptr) {
+      chainStores.insert(step.Store);
+    }
+    chainLoads.insert(step.Load);
+  }
+  for (llvm::StoreInst *store : overflowStores) {
+    if (chainStores.count(store) == 0) {
+      return 0;
+    }
+  }
+  if (chainStores.size() != overflowStores.size()) {
+    return 0;
+  }
+  for (llvm::Instruction &instruction : llvm::instructions(function)) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load == nullptr) {
+      continue;
+    }
+    std::optional<int64_t> offset =
+        entryStackOffsetOfPointer(load->getPointerOperand(),
+                                  stackAddresses);
+    if (offset.has_value() && *offset >= baseOffset &&
+        chainLoads.count(load) == 0) {
+      return 0;
+    }
+  }
+
+  if (peeledFirstStep) {
+    llvm::LoadInst *firstLoad = steps.front().Load;
+    if (firstLoad->comesBefore(vaStartCall)) {
+      for (llvm::Instruction *instruction = firstLoad->getNextNode();
+           instruction != nullptr && instruction != vaStartCall;
+           instruction = instruction->getNextNode()) {
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(instruction)) {
+          if (frameOffsetInRange(store->getPointerOperand(), frame,
+                                 info->VaListOffset, rangeEnd)
+                  .has_value()) {
+            return 0;
+          }
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(instruction)) {
+          const llvm::Function *callee = call->getCalledFunction();
+          if (callee == nullptr ||
+              !callee->getName().starts_with("llvm.dbg.")) {
+            return 0;
+          }
+        }
+      }
+      vaStartCall->moveBefore(firstLoad->getIterator());
+    }
+  }
+
+  for (const UnrolledOverflowStep &step : steps) {
+    llvm::IRBuilder<> builder(step.Load);
+    llvm::Value *vaList = apPtr;
+    if (!vaList->getType()->isPointerTy()) {
+      vaList = builder.CreateIntToPtr(
+          vaList, llvm::PointerType::get(function.getContext(), 0),
+          "notdec.va_arg.ap");
+    }
+    llvm::Value *value =
+        builder.CreateVAArg(vaList, step.Load->getType(), "notdec.va_arg");
+    step.Load->replaceAllUsesWith(value);
+    step.Load->eraseFromParent();
+    if (step.Store != nullptr && step.Store->getParent() != nullptr) {
+      step.Store->eraseFromParent();
+    }
+  }
+  return steps.size();
+}
+
 } // namespace
 
 uint64_t foldManualVaArgSequences(llvm::Module &module) {
@@ -1635,6 +3829,15 @@ uint64_t foldManualVaArgSequences(llvm::Module &module) {
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;
+    }
+    if (nativeVarArgInfo(function).has_value()) {
+      uint64_t local = foldRegisterPromotedVaArgLoops(function);
+      if (local == 0) {
+        local = foldUnrolledOverflowVaArgChains(function);
+      }
+      if (local > 0) {
+        folded += local;
+      }
     }
     std::vector<llvm::BranchInst *> branches;
     for (llvm::Instruction &inst : llvm::instructions(function)) {

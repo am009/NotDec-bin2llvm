@@ -1459,6 +1459,375 @@ bool testVarArgPrologueWithSingleGpSaveIsDetected() {
                 "single GP save case did not insert llvm.va_start");
 }
 
+bool testVarArgPrologueIgnoresCrossBlockGpOffsetBump() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-cross-block-gp-bump", context);
+  llvm::IRBuilder<> builder(context);
+  VarArgTestFixture fixture = buildVarArgTestFixture(
+      module, "vararg_cross_block_gp_bump", builder);
+  llvm::Value *vaList = emitManualVaListInit(builder, fixture.Frame, 0, 16, 208);
+  emitVarArgAlTestAndXmmSave(builder, module, fixture.Frame, fixture.Rax,
+                             fixture.Zmm0, fixture.Zmm1, "done");
+  // 后续块里常量折叠出来的 va_arg 推进写：不能被 va_start 块里的
+  // fp_offset=48 跨块配对，否则会误算成 fixed_gp=3。
+  builder.CreateStore(
+      llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 24),
+      emitFramePointer(builder, fixture.Frame, 0));
+  builder.CreateCall(fixture.UseVaList, {vaList});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*fixture.Function);
+  return expect(summary.FunctionsDetected == 1,
+                "cross-block gp_offset bump prevented detection") &&
+         expect(summary.FunctionsRewritten == 1,
+                "cross-block gp_offset bump prevented rewrite") &&
+         expect(info.has_value() && info->FixedGp == 2,
+                "cross-block gp_offset bump corrupted fixed_gp") &&
+         expect(summary.VaStartCallsInserted == 1 &&
+                    countVaStartCalls(*fixture.Function) == 1,
+                "cross-block gp_offset bump case did not insert one va_start");
+}
+
+bool testVarArgProloguePrefersCandidateMatchingXmmSaveArea() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-xmm-save-area", context);
+  llvm::IRBuilder<> builder(context);
+  VarArgTestFixture fixture = buildVarArgTestFixture(
+      module, "vararg_xmm_save_area", builder);
+  // 两个大小同为 2 的 GP 组：真保存区 base=208（R8/R9 -> 240/248），
+  // 另一个 base=96 的普通 spill 组（同样 R8/R9 -> 128/136）。旧实现按
+  // base 升序选中 96，随后 FP 窗口撞上 240/248 整函数放弃。
+  llvm::GlobalVariable *r8 = module.getGlobalVariable("R8");
+  llvm::GlobalVariable *r9 = module.getGlobalVariable("R9");
+  if (!expect(r8 != nullptr && r9 != nullptr, "R8/R9 globals missing")) {
+    return false;
+  }
+  builder.CreateStore(loadRegister(builder, r8, "R8", "spill_r8"),
+                      emitFramePointer(builder, fixture.Frame, 128));
+  builder.CreateStore(loadRegister(builder, r9, "R9", "spill_r9"),
+                      emitFramePointer(builder, fixture.Frame, 136));
+  llvm::Value *vaList = emitManualVaListInit(builder, fixture.Frame, 0, 8, 208);
+  emitVarArgAlTestAndXmmSave(builder, module, fixture.Frame, fixture.Rax,
+                             fixture.Zmm0, fixture.Zmm1, "done");
+  builder.CreateCall(fixture.UseVaList, {vaList});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*fixture.Function);
+  return expect(summary.FunctionsDetected == 1,
+                "XMM-aligned save-area candidate was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "XMM-aligned save-area candidate was not rewritten") &&
+         expect(info.has_value() && info->FixedGp == 1 &&
+                    info->SaveAreaOffset == 208,
+                "wrong GP save-area candidate was selected") &&
+         expect(countVaStartCalls(*fixture.Function) == 1,
+                "XMM-aligned save-area case did not insert va_start");
+}
+
+bool testVarArgPrologueNoGpSavesWithUnrelatedSpillsAndXmmStores() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-unrelated-spills", context);
+  llvm::IRBuilder<> builder(context);
+  VarArgTestFixture fixture = buildVarArgTestFixture(
+      module, "vararg_unrelated_spills", builder, /*withGpSaves=*/false);
+  auto *i128Type = llvm::Type::getInt128Ty(context);
+  auto *i512Type = llvm::IntegerType::get(context, 512);
+  llvm::GlobalVariable *r8 = module.getGlobalVariable("R8");
+  if (!expect(r8 != nullptr, "R8 global missing")) {
+    return false;
+  }
+  // 无关 GP spill：R8 -> base=32 的单槽组（fixed_gp=6 时不是变参保存区）。
+  builder.CreateStore(loadRegister(builder, r8, "R8", "unrelated_gp_spill"),
+                      emitFramePointer(builder, fixture.Frame, 64));
+  // 无关 128-bit ZMM 栈写：base=48 的单槽 XMM 组，必须被跳过，不能和真正的
+  // XMM 保存区 base=208 混为一谈。
+  llvm::GlobalVariable *zmm2 =
+      createRegisterGlobal(module, "ZMM2", i512Type, 0, 64);
+  llvm::Value *unrelatedZmm = builder.CreateCall(
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, llvm::PointerType::get(context, 0), i128Type, 512, 128),
+      {zmm2, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0)},
+      "unrelated_zmm");
+  builder.CreateStore(unrelatedZmm,
+                      emitFramePointer(builder, fixture.Frame, 96));
+  llvm::Value *vaList = emitManualVaListInit(builder, fixture.Frame, 0, 48, 208);
+  emitVarArgAlTestAndXmmSave(builder, module, fixture.Frame, fixture.Rax,
+                             fixture.Zmm0, fixture.Zmm1, "done");
+  builder.CreateCall(fixture.UseVaList, {vaList});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*fixture.Function);
+  return expect(summary.FunctionsDetected == 1,
+                "unrelated spills hid the real XMM save area") &&
+         expect(summary.FunctionsRewritten == 1,
+                "unrelated spills prevented the XMM save-area rewrite") &&
+         expect(info.has_value() && info->FixedGp == 6 &&
+                    info->SaveAreaOffset == 208,
+                "unrelated spills corrupted the recovered layout") &&
+         expect(summary.RegisterSavesRemoved == 2,
+                "unrelated spills were removed as vararg saves") &&
+         expect(countVaStartCalls(*fixture.Function) == 1,
+                "unrelated-spill case did not insert va_start");
+}
+
+struct PeeledGpVarArgFixture {
+  llvm::Function *Function = nullptr;
+  llvm::AllocaInst *Frame = nullptr;
+};
+
+// -O3 剥离 GP va_arg 的形态：R8/R9 保存在 base=208 的 +32/+40；va_start 块
+// 先读 +32 并把 gp_offset 写成 40，后继单前驱块读 +40 并把 gp_offset 写成 48。
+// addUnmatchedLoad=true 时在独立块里再加一条 +40 的读，且没有推进写，用于验证
+// 完整性护栏会保守拒绝。
+PeeledGpVarArgFixture buildPeeledGpVarArgFixture(
+    llvm::Module &module, const llvm::Twine &name, llvm::IRBuilder<> &builder,
+    bool addUnmatchedLoad) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *i128Type = llvm::Type::getInt128Ty(context);
+  auto *i512Type = llvm::IntegerType::get(context, 512);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *zmm0 =
+      createRegisterGlobal(module, "ZMM0", i512Type, 0, 64);
+  llvm::GlobalVariable *zmm1 =
+      createRegisterGlobal(module, "ZMM1", i512Type, 0, 64);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "peeled_gp_sink");
+  llvm::Function *useVaList = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                              {llvm::PointerType::get(context, 0)}, false),
+      llvm::GlobalValue::ExternalLinkage, "peeled_gp_use_va_list", module);
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64Type}, false),
+      llvm::GlobalValue::InternalLinkage, name, module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *xmmSave =
+      llvm::BasicBlock::Create(context, "xmm_save", function);
+  llvm::BasicBlock *peeled =
+      llvm::BasicBlock::Create(context, "peeled_gp", function);
+  llvm::BasicBlock *done =
+      llvm::BasicBlock::Create(context, "done", function);
+  llvm::IRBuilder<> localBuilder(entry);
+  llvm::AllocaInst *frame = localBuilder.CreateAlloca(
+      llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 400), nullptr,
+      "frame");
+  auto framePointer = [&](uint64_t offset) {
+    return localBuilder.CreateGEP(
+        llvm::Type::getInt8Ty(context), frame,
+        llvm::ConstantInt::get(i64Type, offset));
+  };
+  localBuilder.CreateStore(
+      loadRegister(localBuilder, r8, "R8", "saved_r8"),
+      framePointer(240));
+  localBuilder.CreateStore(
+      loadRegister(localBuilder, r9, "R9", "saved_r9"),
+      framePointer(248));
+  // O3 的剥离读可能排在 va_list 字段写之前；va_start 必须插到更早的位置。
+  llvm::LoadInst *step0 = localBuilder.CreateLoad(
+      i64Type, framePointer(240), "peeled_gp_step0");
+  localBuilder.CreateStore(step0, sink);
+  emitManualVaListInit(localBuilder, frame, 0, 40, 208);
+  llvm::Value *al = localBuilder.CreateCall(
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, llvm::PointerType::get(context, 0),
+          llvm::Type::getInt8Ty(context), 64, 8),
+      {rax, llvm::ConstantInt::get(i64Type, 0)}, "al");
+  llvm::Value *alZero = localBuilder.CreateICmpEQ(
+      al, llvm::ConstantInt::get(llvm::Type::getInt8Ty(context), 0));
+  localBuilder.CreateCondBr(alZero, peeled, xmmSave);
+
+  localBuilder.SetInsertPoint(xmmSave);
+  llvm::Value *savedZmm0 = localBuilder.CreateCall(
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, llvm::PointerType::get(context, 0), i128Type, 512, 128),
+      {zmm0, llvm::ConstantInt::get(i64Type, 0)}, "saved_zmm0");
+  localBuilder.CreateStore(savedZmm0, framePointer(256));
+  llvm::Value *savedZmm1 = localBuilder.CreateCall(
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, llvm::PointerType::get(context, 0), i128Type, 512, 128),
+      {zmm1, llvm::ConstantInt::get(i64Type, 0)}, "saved_zmm1");
+  localBuilder.CreateStore(savedZmm1, framePointer(272));
+  localBuilder.CreateBr(done);
+
+  localBuilder.SetInsertPoint(peeled);
+  llvm::LoadInst *step1 = localBuilder.CreateLoad(
+      i64Type, framePointer(248), "peeled_gp_step1");
+  localBuilder.CreateStore(step1, sink);
+  localBuilder.CreateStore(llvm::ConstantInt::get(i32Type, 48),
+                           framePointer(0));
+  localBuilder.CreateBr(done);
+
+  localBuilder.SetInsertPoint(done);
+  localBuilder.CreateCall(useVaList, {framePointer(0)});
+  if (addUnmatchedLoad) {
+    llvm::BasicBlock *unmatched =
+        llvm::BasicBlock::Create(context, "unmatched", function);
+    localBuilder.CreateBr(unmatched);
+    localBuilder.SetInsertPoint(unmatched);
+    llvm::LoadInst *extra = localBuilder.CreateLoad(
+        i64Type, framePointer(248), "unmatched_gp_step1");
+    localBuilder.CreateStore(extra, sink);
+    localBuilder.CreateRetVoid();
+  } else {
+    localBuilder.CreateRetVoid();
+  }
+  (void)builder;
+  return PeeledGpVarArgFixture{function, frame};
+}
+
+bool hasDirectFrameLoad(const llvm::Function &function,
+                        const llvm::AllocaInst *frame, uint64_t offset) {
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (load == nullptr) {
+      continue;
+    }
+    const llvm::Value *pointer =
+        load->getPointerOperand()->stripPointerCasts();
+    if (pointer == frame && offset == 0) {
+      return true;
+    }
+    const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(pointer);
+    if (gep == nullptr || gep->getNumOperands() != 2 ||
+        gep->getPointerOperand()->stripPointerCasts() != frame) {
+      continue;
+    }
+    const auto *index = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+    if (index != nullptr && index->getZExtValue() == offset) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hasFrameGpBumpStore(const llvm::Function &function,
+                         const llvm::AllocaInst *frame) {
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store == nullptr) {
+      continue;
+    }
+    const auto *constant =
+        llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+    if (constant == nullptr || !constant->getType()->isIntegerTy(32) ||
+        constant->getZExtValue() != 48) {
+      continue;
+    }
+    const llvm::Value *pointer =
+        store->getPointerOperand()->stripPointerCasts();
+    if (pointer == frame) {
+      return true;
+    }
+    const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(pointer);
+    if (gep == nullptr || gep->getNumOperands() != 2 ||
+        gep->getPointerOperand()->stripPointerCasts() != frame) {
+      continue;
+    }
+    const auto *index = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+    if (index != nullptr && index->getZExtValue() == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool testVarArgPrologueWithPeeledGpVaArgsRewritesToVaArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-peeled-gp", context);
+  llvm::IRBuilder<> builder(context);
+  PeeledGpVarArgFixture fixture = buildPeeledGpVarArgFixture(
+      module, "vararg_peeled_gp", builder, /*addUnmatchedLoad=*/false);
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*fixture.Function);
+  unsigned vaStartIndex = 0;
+  unsigned firstVaArgIndex = 0;
+  bool sawVaStart = false;
+  bool sawVaArg = false;
+  unsigned index = 0;
+  for (llvm::Instruction &inst : fixture.Function->getEntryBlock()) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() != nullptr &&
+        call->getCalledFunction()->getName().starts_with("llvm.va_start")) {
+      if (!sawVaStart) {
+        vaStartIndex = index;
+      }
+      sawVaStart = true;
+    }
+    if (llvm::isa<llvm::VAArgInst>(inst) && !sawVaArg) {
+      firstVaArgIndex = index;
+      sawVaArg = true;
+    }
+    ++index;
+  }
+  unsigned vaArgCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(*fixture.Function)) {
+    if (llvm::isa<llvm::VAArgInst>(inst)) {
+      ++vaArgCount;
+    }
+  }
+  return expect(summary.FunctionsDetected == 1,
+                "peeled GP va_arg prologue was not detected") &&
+         expect(summary.FunctionsRewritten == 1,
+                "peeled GP va_arg prologue was not rewritten") &&
+         expect(info.has_value() && info->FixedGp == 4 &&
+                    info->SaveAreaOffset == 208,
+                "peeled GP va_arg prologue did not recover fixed_gp=4") &&
+         expect(countVaStartCalls(*fixture.Function) == 1 &&
+                    sawVaStart && sawVaArg && vaStartIndex < firstVaArgIndex,
+                "va_start did not dominate the first va_arg") &&
+         expect(vaArgCount == 2,
+                "peeled save-area loads were not both replaced with va_arg") &&
+         expect(!hasDirectFrameLoad(*fixture.Function, fixture.Frame, 240) &&
+                    !hasDirectFrameLoad(*fixture.Function, fixture.Frame, 248),
+                "peeled save-area loads survived the rewrite") &&
+         expect(!hasFrameGpBumpStore(*fixture.Function, fixture.Frame),
+                "peeled gp_offset=48 bump store survived the rewrite");
+}
+
+bool testVarArgPrologueWithUnmatchedSaveAreaLoadIsRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-unmatched-save-load", context);
+  llvm::IRBuilder<> builder(context);
+  PeeledGpVarArgFixture fixture = buildPeeledGpVarArgFixture(
+      module, "vararg_unmatched_save_load", builder,
+      /*addUnmatchedLoad=*/true);
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  unsigned vaArgCount = 0;
+  for (llvm::Instruction &inst : llvm::instructions(*fixture.Function)) {
+    if (llvm::isa<llvm::VAArgInst>(inst)) {
+      ++vaArgCount;
+    }
+  }
+  return expect(summary.FunctionsDetected == 0 &&
+                    summary.FunctionsRewritten == 0 &&
+                    summary.VaStartCallsInserted == 0 &&
+                    summary.VaListFieldStoresRemoved == 0,
+                "unmatched save-area load was not conservatively skipped") &&
+         expect(countVaStartCalls(*fixture.Function) == 0 && vaArgCount == 0 &&
+                    !notdec::bin2llvm::isNativeVarArgFunction(*fixture.Function),
+                "unmatched save-area load was partially rewritten");
+}
+
 struct IntegerOnlyVarArgFixture {
   llvm::Function *Function = nullptr;
   llvm::AllocaInst *Frame = nullptr;
@@ -2296,6 +2665,1242 @@ bool testInterfacePruningDropsUnusedInternalVarArgTail() {
                   "module failed verifier after pruning unused vararg tail");
 }
 
+void attachPromotedVarArgLayout(llvm::Function &function, uint64_t fixedGp,
+                                uint64_t saveAreaOffset,
+                                uint64_t vaListOffset) {
+  llvm::LLVMContext &context = function.getContext();
+  std::vector<llvm::Metadata *> fields{
+      llvm::MDString::get(context, "fixed_gp=" + std::to_string(fixedGp)),
+      llvm::MDString::get(context, "fixed_fp=0"),
+      llvm::MDString::get(
+          context, "save_area=" + std::to_string(saveAreaOffset)),
+      llvm::MDString::get(context,
+                          "va_list=" + std::to_string(vaListOffset)),
+      llvm::MDString::get(context, "saved="),
+  };
+  function.setMetadata("notdec.vararg",
+                       llvm::MDNode::get(context, fields));
+}
+
+llvm::CallInst *emitPromotedVaStart(llvm::Module &module,
+                                    llvm::IRBuilder<> &builder,
+                                    llvm::Value *apPtr) {
+  llvm::LLVMContext &context = module.getContext();
+  llvm::Function *vaStart = llvm::Intrinsic::getOrInsertDeclaration(
+      &module, llvm::Intrinsic::vastart,
+      {llvm::PointerType::get(context, 0)});
+  return builder.CreateCall(vaStart, {apPtr});
+}
+
+bool frameRangeStoreRemains(const llvm::Function &function,
+                            const llvm::AllocaInst *frame, uint64_t begin,
+                            uint64_t end) {
+  for (const llvm::Instruction &instruction :
+       llvm::instructions(function)) {
+    const auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+    if (store == nullptr) {
+      continue;
+    }
+    const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+        store->getPointerOperand()->stripPointerCasts());
+    if (gep == nullptr || gep->getNumOperands() != 2 ||
+        gep->getPointerOperand()->stripPointerCasts() != frame) {
+      continue;
+    }
+    const auto *index =
+        llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+    if (index != nullptr && index->getZExtValue() >= begin &&
+        index->getZExtValue() < end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct PromotedVaArgFixture {
+  llvm::Function *Function = nullptr;
+  llvm::AllocaInst *Frame = nullptr;
+  llvm::GlobalVariable *Rsp = nullptr;
+};
+
+PromotedVaArgFixture buildPromotedVaArgSharedJoin(
+    llvm::Module &module, llvm::StringRef name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (name + ".sink").str());
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::InternalLinkage, name, module);
+  attachPromotedVarArgLayout(*function, /*fixedGp=*/4,
+                             /*saveAreaOffset=*/224,
+                             /*vaListOffset=*/96);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *reg =
+      llvm::BasicBlock::Create(context, "reg", function);
+  llvm::BasicBlock *stack =
+      llvm::BasicBlock::Create(context, "stack", function);
+  llvm::BasicBlock *join =
+      llvm::BasicBlock::Create(context, "join", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 400), nullptr, "frame");
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *saveInteger = builder.CreatePtrToInt(
+      emitFramePointer(builder, frame, 224), i64Type, "save.int");
+  llvm::Value *ovfInitial = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 8), "ovf.initial");
+  emitPromotedVaStart(module, builder,
+                      emitFramePointer(builder, frame, 96));
+  builder.CreateBr(header);
+
+  builder.SetInsertPoint(header);
+  auto *gpPhi = builder.CreatePHI(i8Type, 2, "gp.phi");
+  auto *ovfPhi = builder.CreatePHI(i64Type, 2, "ovf.phi");
+  gpPhi->addIncoming(llvm::ConstantInt::get(i8Type, 32), entry);
+  ovfPhi->addIncoming(ovfInitial, entry);
+  llvm::Value *limit =
+      builder.CreateICmpULT(gpPhi, llvm::ConstantInt::get(i8Type, 48));
+  builder.CreateCondBr(limit, reg, stack);
+
+  builder.SetInsertPoint(reg);
+  llvm::Value *gpNext = builder.CreateAdd(
+      gpPhi, llvm::ConstantInt::get(i8Type, 8), "gp.next");
+  llvm::Value *gpWide = builder.CreateZExt(gpPhi, i64Type, "gp.wide");
+  llvm::Value *regAddress =
+      builder.CreateAdd(saveInteger, gpWide, "reg.addr");
+  llvm::Value *regLow =
+      builder.CreateTrunc(regAddress, i32Type, "reg.low");
+  llvm::Value *regHighShift = builder.CreateLShr(
+      regAddress, llvm::ConstantInt::get(i64Type, 32), "reg.high.shift");
+  llvm::Value *regHigh =
+      builder.CreateTrunc(regHighShift, i32Type, "reg.high");
+  builder.CreateBr(join);
+
+  builder.SetInsertPoint(stack);
+  llvm::Value *ovfNext = builder.CreateAdd(
+      ovfPhi, llvm::ConstantInt::get(i64Type, 8), "ovf.next");
+  llvm::Value *stackLow =
+      builder.CreateTrunc(ovfPhi, i32Type, "stack.low");
+  llvm::Value *stackHighShift = builder.CreateLShr(
+      ovfPhi, llvm::ConstantInt::get(i64Type, 32), "stack.high.shift");
+  llvm::Value *stackHigh =
+      builder.CreateTrunc(stackHighShift, i32Type, "stack.high");
+  builder.CreateBr(join);
+
+  builder.SetInsertPoint(join);
+  auto *addressLow = builder.CreatePHI(i32Type, 2, "address.low");
+  auto *addressHigh = builder.CreatePHI(i32Type, 2, "address.high");
+  auto *gpLatch = builder.CreatePHI(i8Type, 2, "gp.latch");
+  auto *ovfLatch = builder.CreatePHI(i64Type, 2, "ovf.latch");
+  addressLow->addIncoming(regLow, reg);
+  addressLow->addIncoming(stackLow, stack);
+  addressHigh->addIncoming(regHigh, reg);
+  addressHigh->addIncoming(stackHigh, stack);
+  gpLatch->addIncoming(gpNext, reg);
+  gpLatch->addIncoming(gpPhi, stack);
+  ovfLatch->addIncoming(ovfPhi, reg);
+  ovfLatch->addIncoming(ovfNext, stack);
+  llvm::Value *wideLow =
+      builder.CreateZExt(addressLow, i64Type, "address.low.wide");
+  llvm::Value *wideHigh =
+      builder.CreateZExt(addressHigh, i64Type, "address.high.wide");
+  llvm::Value *shiftedHigh = builder.CreateShl(
+      wideHigh, llvm::ConstantInt::get(i64Type, 32),
+      "address.high.shift");
+  llvm::Value *address =
+      builder.CreateOr(wideLow, shiftedHigh, "address");
+  if (auto *disjoint =
+          llvm::dyn_cast<llvm::PossiblyDisjointInst>(address)) {
+    disjoint->setIsDisjoint(true);
+  }
+  llvm::Value *addressPointer =
+      builder.CreateIntToPtr(address, ptrType, "address.ptr");
+  llvm::LoadInst *value =
+      builder.CreateLoad(i64Type, addressPointer, "va.value");
+  builder.CreateStore(value, sink);
+  gpPhi->addIncoming(gpLatch, join);
+  ovfPhi->addIncoming(ovfLatch, join);
+  llvm::Value *finished = builder.CreateICmpEQ(
+      value, llvm::ConstantInt::get(i64Type, 0), "finished");
+  builder.CreateCondBr(finished, exit, header);
+
+  builder.SetInsertPoint(exit);
+  llvm::Value *gpOut =
+      builder.CreateZExt(gpLatch, i32Type, "gp.out");
+  builder.CreateStore(gpOut, emitFramePointer(builder, frame, 96));
+  builder.CreateStore(ovfLatch, emitFramePointer(builder, frame, 104));
+  builder.CreateRetVoid();
+
+  return PromotedVaArgFixture{function, frame, rsp};
+}
+
+bool testRegisterPromotedVaArgLoopSharedJoinFoldsToVaArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-promoted-vaarg-shared-join", context);
+  PromotedVaArgFixture fixture =
+      buildPromotedVaArgSharedJoin(module, "promoted_shared_join");
+  uint64_t folded =
+      notdec::bin2llvm::foldManualVaArgSequences(module);
+  unsigned vaArgs = 0;
+  bool rspLoadRemains = false;
+  for (llvm::Instruction &instruction :
+       llvm::instructions(*fixture.Function)) {
+    if (llvm::isa<llvm::VAArgInst>(instruction)) {
+      ++vaArgs;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+      if (load->getPointerOperand()->stripPointerCasts() == fixture.Rsp) {
+        rspLoadRemains = true;
+      }
+    }
+  }
+  return expect(folded == 1,
+                "register-promoted shared-join va_arg was not folded") &&
+         expect(vaArgs == 1,
+                "register-promoted shared-join did not produce one va_arg") &&
+         expect(!frameRangeStoreRemains(*fixture.Function, fixture.Frame, 96,
+                                        120),
+                "register-promoted shared-join writeback stores survived") &&
+         expect(!rspLoadRemains,
+                "register-promoted shared-join RSP read is not dead") &&
+         verifyOk(module,
+                  "module failed verifier after shared-join va_arg fold");
+}
+
+PromotedVaArgFixture buildPromotedVaArgTailDuplicated(
+    llvm::Module &module, llvm::StringRef name, bool escapeOverflow) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (name + ".sink").str());
+  auto *escape = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (name + ".escape").str());
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::InternalLinkage, name, module);
+  attachPromotedVarArgLayout(*function, /*fixedGp=*/4,
+                             /*saveAreaOffset=*/224,
+                             /*vaListOffset=*/96);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *reg =
+      llvm::BasicBlock::Create(context, "reg", function);
+  llvm::BasicBlock *stack =
+      llvm::BasicBlock::Create(context, "stack", function);
+  llvm::BasicBlock *latch =
+      llvm::BasicBlock::Create(context, "latch", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 400), nullptr,
+      "frame");
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *saveInteger = builder.CreatePtrToInt(
+      emitFramePointer(builder, frame, 224), i64Type, "save.int");
+  llvm::Value *ovfInitial = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 8), "ovf.initial");
+  emitPromotedVaStart(module, builder,
+                      emitFramePointer(builder, frame, 96));
+  builder.CreateBr(header);
+
+  builder.SetInsertPoint(header);
+  auto *gpPhi = builder.CreatePHI(i32Type, 2, "gp.phi");
+  auto *ovfPhi = builder.CreatePHI(i64Type, 2, "ovf.phi");
+  gpPhi->addIncoming(llvm::ConstantInt::get(i32Type, 32), entry);
+  ovfPhi->addIncoming(ovfInitial, entry);
+  llvm::Value *limit = builder.CreateICmpULT(
+      gpPhi, llvm::ConstantInt::get(i32Type, 48));
+  builder.CreateCondBr(limit, reg, stack);
+
+  builder.SetInsertPoint(reg);
+  llvm::Value *gpNext = builder.CreateAdd(
+      gpPhi, llvm::ConstantInt::get(i32Type, 8), "gp.next");
+  llvm::Value *gpWide =
+      builder.CreateZExt(gpPhi, i64Type, "gp.wide");
+  llvm::Value *regAddress =
+      builder.CreateAdd(saveInteger, gpWide, "reg.addr");
+  llvm::Value *regAddressPointer =
+      builder.CreateIntToPtr(regAddress, ptrType, "reg.addr.ptr");
+  llvm::LoadInst *regLoad =
+      builder.CreateLoad(i64Type, regAddressPointer, "reg.value");
+  builder.CreateStore(regLoad, sink);
+  builder.CreateBr(latch);
+
+  builder.SetInsertPoint(stack);
+  llvm::Value *ovfNext = builder.CreateAdd(
+      ovfPhi, llvm::ConstantInt::get(i64Type, 8), "ovf.next");
+  llvm::Value *stackAddressPointer =
+      builder.CreateIntToPtr(ovfPhi, ptrType, "stack.addr.ptr");
+  llvm::LoadInst *stackLoad =
+      builder.CreateLoad(i64Type, stackAddressPointer, "stack.value");
+  builder.CreateStore(stackLoad, sink);
+  builder.CreateBr(latch);
+
+  builder.SetInsertPoint(latch);
+  auto *gpLatch = builder.CreatePHI(i32Type, 2, "gp.latch");
+  auto *ovfLatch = builder.CreatePHI(i64Type, 2, "ovf.latch");
+  gpLatch->addIncoming(gpNext, reg);
+  gpLatch->addIncoming(gpPhi, stack);
+  ovfLatch->addIncoming(ovfPhi, reg);
+  ovfLatch->addIncoming(ovfNext, stack);
+  gpPhi->addIncoming(gpLatch, latch);
+  ovfPhi->addIncoming(ovfLatch, latch);
+  builder.CreateStore(gpLatch, emitFramePointer(builder, frame, 96));
+  builder.CreateStore(ovfLatch, emitFramePointer(builder, frame, 104));
+  if (escapeOverflow) {
+    builder.CreateStore(ovfPhi, escape);
+  }
+  builder.CreateBr(header);
+
+  return PromotedVaArgFixture{function, frame, rsp};
+}
+
+bool testRegisterPromotedVaArgLoopTailDuplicatedFoldsToVaArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-promoted-vaarg-tail-duplicated", context);
+  PromotedVaArgFixture fixture = buildPromotedVaArgTailDuplicated(
+      module, "promoted_tail_duplicated", /*escapeOverflow=*/false);
+  uint64_t folded =
+      notdec::bin2llvm::foldManualVaArgSequences(module);
+  unsigned vaArgs = 0;
+  bool rspLoadRemains = false;
+  for (llvm::Instruction &instruction :
+       llvm::instructions(*fixture.Function)) {
+    if (llvm::isa<llvm::VAArgInst>(instruction)) {
+      ++vaArgs;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+      if (load->getPointerOperand()->stripPointerCasts() == fixture.Rsp) {
+        rspLoadRemains = true;
+      }
+    }
+  }
+  return expect(folded == 2,
+                "tail-duplicated register va_args were not folded") &&
+         expect(vaArgs == 2,
+                "tail-duplicated register va_args did not become two va_arg") &&
+         expect(!frameRangeStoreRemains(*fixture.Function, fixture.Frame, 96,
+                                        120),
+                "tail-duplicated writeback stores survived") &&
+         expect(!rspLoadRemains,
+                "tail-duplicated RSP read is not dead") &&
+         verifyOk(module,
+                  "module failed verifier after tail-duplicated va_arg fold");
+}
+
+bool testRegisterPromotedVaArgLoopWithEscapedOverflowIsRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-promoted-vaarg-escaped-overflow", context);
+  PromotedVaArgFixture fixture = buildPromotedVaArgTailDuplicated(
+      module, "promoted_escaped_overflow", /*escapeOverflow=*/true);
+  uint64_t folded =
+      notdec::bin2llvm::foldManualVaArgSequences(module);
+  unsigned vaArgs = 0;
+  for (llvm::Instruction &instruction :
+       llvm::instructions(*fixture.Function)) {
+    if (llvm::isa<llvm::VAArgInst>(instruction)) {
+      ++vaArgs;
+    }
+  }
+  return expect(folded == 0,
+                "escaped overflow PHI was not conservatively rejected") &&
+         expect(vaArgs == 0,
+                "escaped overflow PHI was partially rewritten") &&
+         expect(frameRangeStoreRemains(*fixture.Function, fixture.Frame, 96,
+                                       120),
+                "escaped overflow case lost its writeback stores") &&
+         verifyOk(module,
+                  "module failed verifier after escaped overflow rejection");
+}
+
+// O2/echo bb_5075 形状（Shape B2）：reg/stack 两个分支各带一条条件跳转，
+// 既在 latch 汇合继续循环，也在出口汇合直接带出 gpNext/ovfNext；出口 PHI
+// 原样取 (gpPhi, gpNext) / (ovfPhi, ovfNext)，并承担延迟写回 store。
+struct PromotedVaArgExitPhiFixture {
+  PromotedVaArgFixture Base;
+  llvm::Value *GpPhi = nullptr;
+  llvm::Value *GpNext = nullptr;
+  llvm::Value *OvfPhi = nullptr;
+  llvm::Value *OvfNext = nullptr;
+  llvm::PHINode *GpExit = nullptr;
+  llvm::PHINode *OvfExit = nullptr;
+  llvm::BasicBlock *Reg = nullptr;
+  llvm::BasicBlock *Stack = nullptr;
+};
+
+PromotedVaArgExitPhiFixture buildPromotedVaArgExitPhiNext(
+    llvm::Module &module, llvm::StringRef name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (name + ".sink").str());
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::InternalLinkage, name, module);
+  attachPromotedVarArgLayout(*function, /*fixedGp=*/4,
+                             /*saveAreaOffset=*/224,
+                             /*vaListOffset=*/96);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *reg =
+      llvm::BasicBlock::Create(context, "reg", function);
+  llvm::BasicBlock *stack =
+      llvm::BasicBlock::Create(context, "stack", function);
+  llvm::BasicBlock *latch =
+      llvm::BasicBlock::Create(context, "latch", function);
+  llvm::BasicBlock *exitJoin =
+      llvm::BasicBlock::Create(context, "exit.join", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 400), nullptr,
+      "frame");
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *saveInteger = builder.CreatePtrToInt(
+      emitFramePointer(builder, frame, 224), i64Type, "save.int");
+  llvm::Value *ovfInitial = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 8), "ovf.initial");
+  emitPromotedVaStart(module, builder,
+                      emitFramePointer(builder, frame, 96));
+  builder.CreateBr(header);
+
+  builder.SetInsertPoint(header);
+  auto *gpPhi = builder.CreatePHI(i32Type, 2, "gp.phi");
+  auto *ovfPhi = builder.CreatePHI(i64Type, 2, "ovf.phi");
+  gpPhi->addIncoming(llvm::ConstantInt::get(i32Type, 32), entry);
+  ovfPhi->addIncoming(ovfInitial, entry);
+  llvm::Value *limit = builder.CreateICmpULT(
+      gpPhi, llvm::ConstantInt::get(i32Type, 48));
+  builder.CreateCondBr(limit, reg, stack);
+
+  builder.SetInsertPoint(reg);
+  llvm::Value *gpNext = builder.CreateAdd(
+      gpPhi, llvm::ConstantInt::get(i32Type, 8), "gp.next");
+  llvm::Value *gpWide = builder.CreateZExt(gpPhi, i64Type, "gp.wide");
+  llvm::Value *regAddress =
+      builder.CreateAdd(saveInteger, gpWide, "reg.addr");
+  llvm::Value *regPointer =
+      builder.CreateIntToPtr(regAddress, ptrType, "reg.addr.ptr");
+  llvm::LoadInst *regLoad =
+      builder.CreateLoad(i64Type, regPointer, "reg.value");
+  builder.CreateStore(regLoad, sink);
+  llvm::Value *regFinished = builder.CreateICmpEQ(
+      regLoad, llvm::ConstantInt::get(i64Type, 0), "reg.finished");
+  builder.CreateCondBr(regFinished, exitJoin, latch);
+
+  builder.SetInsertPoint(stack);
+  llvm::Value *ovfNext = builder.CreateAdd(
+      ovfPhi, llvm::ConstantInt::get(i64Type, 8), "ovf.next");
+  llvm::Value *stackPointer =
+      builder.CreateIntToPtr(ovfPhi, ptrType, "stack.addr.ptr");
+  llvm::LoadInst *stackLoad =
+      builder.CreateLoad(i64Type, stackPointer, "stack.value");
+  builder.CreateStore(stackLoad, sink);
+  llvm::Value *stackFinished = builder.CreateICmpEQ(
+      stackLoad, llvm::ConstantInt::get(i64Type, 0), "stack.finished");
+  builder.CreateCondBr(stackFinished, exitJoin, latch);
+
+  builder.SetInsertPoint(latch);
+  auto *gpLatch = builder.CreatePHI(i32Type, 2, "gp.latch");
+  auto *ovfLatch = builder.CreatePHI(i64Type, 2, "ovf.latch");
+  gpLatch->addIncoming(gpNext, reg);
+  gpLatch->addIncoming(gpPhi, stack);
+  ovfLatch->addIncoming(ovfPhi, reg);
+  ovfLatch->addIncoming(ovfNext, stack);
+  gpPhi->addIncoming(gpLatch, latch);
+  ovfPhi->addIncoming(ovfLatch, latch);
+  builder.CreateBr(header);
+
+  builder.SetInsertPoint(exitJoin);
+  auto *gpExit = builder.CreatePHI(i32Type, 2, "gp.exit");
+  auto *ovfExit = builder.CreatePHI(i64Type, 2, "ovf.exit");
+  gpExit->addIncoming(gpNext, reg);
+  gpExit->addIncoming(gpPhi, stack);
+  ovfExit->addIncoming(ovfPhi, reg);
+  ovfExit->addIncoming(ovfNext, stack);
+  builder.CreateStore(gpExit, emitFramePointer(builder, frame, 96));
+  builder.CreateStore(ovfExit, emitFramePointer(builder, frame, 104));
+  builder.CreateBr(exit);
+
+  builder.SetInsertPoint(exit);
+  builder.CreateRetVoid();
+
+  return PromotedVaArgExitPhiFixture{
+      PromotedVaArgFixture{function, frame, rsp}, gpPhi, gpNext, ovfPhi,
+      ovfNext, gpExit, ovfExit, reg, stack};
+}
+
+bool testRegisterPromotedVaArgLoopExitPhiNextFoldsToVaArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-promoted-vaarg-exit-phi-next", context);
+  PromotedVaArgExitPhiFixture fixture =
+      buildPromotedVaArgExitPhiNext(module, "promoted_exit_phi_next");
+  auto incomingForBlock = [](llvm::PHINode *phi,
+                             llvm::BasicBlock *block) -> llvm::Value * {
+    if (phi == nullptr) {
+      return nullptr;
+    }
+    for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
+      if (phi->getIncomingBlock(index) == block) {
+        return phi->getIncomingValue(index);
+      }
+    }
+    return nullptr;
+  };
+  const bool exitPhiShape =
+      incomingForBlock(fixture.GpExit, fixture.Reg) == fixture.GpNext &&
+      incomingForBlock(fixture.GpExit, fixture.Stack) == fixture.GpPhi &&
+      incomingForBlock(fixture.OvfExit, fixture.Reg) == fixture.OvfPhi &&
+      incomingForBlock(fixture.OvfExit, fixture.Stack) == fixture.OvfNext;
+  uint64_t folded = notdec::bin2llvm::foldManualVaArgSequences(module);
+  unsigned vaArgs = 0;
+  bool rspLoadRemains = false;
+  for (llvm::Instruction &instruction :
+       llvm::instructions(*fixture.Base.Function)) {
+    if (llvm::isa<llvm::VAArgInst>(instruction)) {
+      ++vaArgs;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+      if (load->getPointerOperand()->stripPointerCasts() == fixture.Base.Rsp) {
+        rspLoadRemains = true;
+      }
+    }
+  }
+  return expect(exitPhiShape,
+                "exit PHI no longer merges (gpPhi,gpNext)/(ovfPhi,ovfNext)") &&
+         expect(folded == 2,
+                "exit-PHI-next register va_args were not folded") &&
+         expect(vaArgs == 2,
+                "exit-PHI-next loop did not produce two va_arg") &&
+         expect(!frameRangeStoreRemains(*fixture.Base.Function,
+                                        fixture.Base.Frame, 96, 120),
+                "exit-PHI-next delayed writeback stores survived") &&
+         expect(!rspLoadRemains,
+                "exit-PHI-next RSP read is not dead") &&
+         verifyOk(module,
+                  "module failed verifier after exit-PHI-next va_arg fold");
+}
+
+struct UnrolledOverflowFixture {
+  llvm::Function *Function = nullptr;
+  llvm::AllocaInst *Frame = nullptr;
+  llvm::GlobalVariable *Rsp = nullptr;
+};
+
+UnrolledOverflowFixture buildUnrolledOverflowChain(
+    llvm::Module &module, llvm::StringRef name, bool extraUnmatchedLoad) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (name + ".sink").str());
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::InternalLinkage, name, module);
+  attachPromotedVarArgLayout(*function, /*fixedGp=*/4,
+                             /*saveAreaOffset=*/224,
+                             /*vaListOffset=*/96);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *gp1 =
+      llvm::BasicBlock::Create(context, "gp1", function);
+  llvm::BasicBlock *chain0 =
+      llvm::BasicBlock::Create(context, "chain0", function);
+  llvm::BasicBlock *chain1 =
+      llvm::BasicBlock::Create(context, "chain1", function);
+  llvm::BasicBlock *chain2 =
+      llvm::BasicBlock::Create(context, "chain2", function);
+  llvm::BasicBlock *extra =
+      extraUnmatchedLoad
+          ? llvm::BasicBlock::Create(context, "extra", function)
+          : nullptr;
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 400), nullptr,
+      "frame");
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "RSP.entry");
+  emitPromotedVaStart(module, builder,
+                      emitFramePointer(builder, frame, 96));
+  llvm::Value *gpArg0 =
+      builder.CreateVAArg(emitFramePointer(builder, frame, 96), i64Type,
+                          "gp.arg0");
+  builder.CreateStore(gpArg0, sink);
+  builder.CreateBr(gp1);
+
+  builder.SetInsertPoint(gp1);
+  llvm::Value *gpArg1 =
+      builder.CreateVAArg(emitFramePointer(builder, frame, 96), i64Type,
+                          "gp.arg1");
+  builder.CreateStore(gpArg1, sink);
+  builder.CreateBr(chain0);
+
+  auto emitStep = [&](llvm::BasicBlock *block, uint64_t loadOffset,
+                      uint64_t storeOffset) {
+    builder.SetInsertPoint(block);
+    llvm::Value *next = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, storeOffset),
+        "ovf.next");
+    builder.CreateStore(next, emitFramePointer(builder, frame, 104));
+    llvm::Value *address = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, loadOffset),
+        "ovf.load.addr");
+    llvm::Value *pointer =
+        builder.CreateIntToPtr(address, ptrType, "ovf.load.ptr");
+    llvm::LoadInst *value =
+        builder.CreateLoad(i64Type, pointer, "ovf.value");
+    builder.CreateStore(value, sink);
+  };
+
+  emitStep(chain0, 8, 16);
+  builder.CreateBr(chain1);
+  emitStep(chain1, 16, 24);
+  builder.CreateBr(chain2);
+  emitStep(chain2, 24, 32);
+  if (extraUnmatchedLoad) {
+    builder.CreateBr(extra);
+    builder.SetInsertPoint(extra);
+    llvm::Value *address = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, 24),
+        "extra.load.addr");
+    llvm::Value *pointer =
+        builder.CreateIntToPtr(address, ptrType, "extra.load.ptr");
+    llvm::LoadInst *value =
+        builder.CreateLoad(i64Type, pointer, "extra.value");
+    builder.CreateStore(value, sink);
+    builder.CreateBr(exit);
+  } else {
+    builder.CreateBr(exit);
+  }
+
+  builder.SetInsertPoint(exit);
+  builder.CreateRetVoid();
+  (void)i32Type;
+  return UnrolledOverflowFixture{function, frame, rsp};
+}
+
+UnrolledOverflowFixture buildPeeledOverflowChain(
+    llvm::Module &module, llvm::StringRef name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (name + ".sink").str());
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::InternalLinkage, name, module);
+  attachPromotedVarArgLayout(*function, /*fixedGp=*/6,
+                             /*saveAreaOffset=*/224,
+                             /*vaListOffset=*/96);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *chain1 =
+      llvm::BasicBlock::Create(context, "chain1", function);
+  llvm::BasicBlock *chain2 =
+      llvm::BasicBlock::Create(context, "chain2", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 400), nullptr,
+      "frame");
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "RSP.entry");
+  // va_start 之后会被上移到第一条剥离 load 之前；它的 ap 指针必须在
+  // 该 load 之前就定义好（真实 IR 里帧指针 GEP 也在入口块顶部）。
+  llvm::Value *vaListPointer = emitFramePointer(builder, frame, 96);
+  llvm::Value *firstAddress = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 16), "first.addr");
+  llvm::Value *firstPointer =
+      builder.CreateIntToPtr(firstAddress, ptrType, "first.ptr");
+  llvm::LoadInst *firstValue =
+      builder.CreateLoad(i64Type, firstPointer, "first.value");
+  builder.CreateStore(firstValue, sink);
+  emitPromotedVaStart(module, builder, vaListPointer);
+  builder.CreateBr(chain1);
+
+  auto emitStep = [&](llvm::BasicBlock *block, uint64_t loadOffset,
+                      uint64_t storeOffset) {
+    builder.SetInsertPoint(block);
+    llvm::Value *next = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, storeOffset),
+        "ovf.next");
+    builder.CreateStore(next, emitFramePointer(builder, frame, 104));
+    llvm::Value *address = builder.CreateAdd(
+        rspEntry, llvm::ConstantInt::get(i64Type, loadOffset),
+        "ovf.load.addr");
+    llvm::Value *pointer =
+        builder.CreateIntToPtr(address, ptrType, "ovf.load.ptr");
+    llvm::LoadInst *value =
+        builder.CreateLoad(i64Type, pointer, "ovf.value");
+    builder.CreateStore(value, sink);
+  };
+
+  emitStep(chain1, 24, 32);
+  builder.CreateBr(chain2);
+  emitStep(chain2, 32, 40);
+  builder.CreateBr(exit);
+
+  builder.SetInsertPoint(exit);
+  builder.CreateRetVoid();
+  return UnrolledOverflowFixture{function, frame, rsp};
+}
+
+bool testUnrolledOverflowVaArgChainFoldsToVaArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("unrolled-overflow-vaarg-chain", context);
+  UnrolledOverflowFixture fixture = buildUnrolledOverflowChain(
+      module, "unrolled_overflow_chain", /*extraUnmatchedLoad=*/false);
+  uint64_t folded =
+      notdec::bin2llvm::foldManualVaArgSequences(module);
+  unsigned vaArgs = 0;
+  for (llvm::Instruction &instruction :
+       llvm::instructions(*fixture.Function)) {
+    if (llvm::isa<llvm::VAArgInst>(instruction)) {
+      ++vaArgs;
+    }
+  }
+  return expect(folded == 3,
+                "unrolled overflow va_arg chain was not folded") &&
+         expect(vaArgs == 5,
+                "unrolled overflow chain did not produce all va_args") &&
+         expect(!frameRangeStoreRemains(*fixture.Function, fixture.Frame, 96,
+                                        120),
+                "unrolled overflow chain writeback stores survived") &&
+         verifyOk(module,
+                  "module failed verifier after unrolled overflow fold");
+}
+
+bool testUnrolledOverflowVaArgChainPeeledStep0FoldsToVaArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("unrolled-overflow-vaarg-peeled", context);
+  UnrolledOverflowFixture fixture = buildPeeledOverflowChain(
+      module, "unrolled_overflow_peeled");
+  uint64_t folded =
+      notdec::bin2llvm::foldManualVaArgSequences(module);
+  unsigned vaArgs = 0;
+  unsigned vaStartIndex = 0;
+  unsigned firstVaArgIndex = 0;
+  bool sawVaStart = false;
+  bool sawVaArg = false;
+  unsigned index = 0;
+  for (llvm::Instruction &instruction : fixture.Function->getEntryBlock()) {
+    if (notdec::bin2llvm::isNativeVarArgFunction(*fixture.Function) &&
+        llvm::isa<llvm::VAArgInst>(instruction) && !sawVaArg) {
+      firstVaArgIndex = index;
+      sawVaArg = true;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      if (call->getCalledFunction() != nullptr &&
+          call->getCalledFunction()->getName().starts_with(
+              "llvm.va_start")) {
+        vaStartIndex = index;
+        sawVaStart = true;
+      }
+    }
+    ++index;
+  }
+  for (llvm::Instruction &instruction :
+       llvm::instructions(*fixture.Function)) {
+    if (llvm::isa<llvm::VAArgInst>(instruction)) {
+      ++vaArgs;
+    }
+  }
+  return expect(folded == 3,
+                "peeled overflow va_arg chain was not folded") &&
+         expect(vaArgs == 3,
+                "peeled overflow chain did not produce all va_args") &&
+         expect(countVaStartCalls(*fixture.Function) == 1 && sawVaStart &&
+                    sawVaArg && vaStartIndex < firstVaArgIndex,
+                "va_start was not moved before the peeled step") &&
+         expect(!frameRangeStoreRemains(*fixture.Function, fixture.Frame, 96,
+                                        120),
+                "peeled overflow chain writeback stores survived") &&
+         verifyOk(module,
+                  "module failed verifier after peeled overflow fold");
+}
+
+bool testUnrolledOverflowVaArgChainWithUnmatchedStackLoadIsRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("unrolled-overflow-vaarg-unmatched", context);
+  UnrolledOverflowFixture fixture = buildUnrolledOverflowChain(
+      module, "unrolled_overflow_unmatched", /*extraUnmatchedLoad=*/true);
+  uint64_t folded =
+      notdec::bin2llvm::foldManualVaArgSequences(module);
+  unsigned vaArgs = 0;
+  for (llvm::Instruction &instruction :
+       llvm::instructions(*fixture.Function)) {
+    if (llvm::isa<llvm::VAArgInst>(instruction)) {
+      ++vaArgs;
+    }
+  }
+  return expect(folded == 0,
+                "unmatched overflow stack load was not conservatively rejected") &&
+         expect(vaArgs == 2,
+                "unmatched overflow stack load was partially rewritten") &&
+         expect(frameRangeStoreRemains(*fixture.Function, fixture.Frame, 96,
+                                       120),
+                "unmatched overflow case lost its writeback stores") &&
+         verifyOk(module,
+                  "module failed verifier after unmatched overflow rejection");
+}
+
+PromotedVaArgFixture buildPromotedVaArgReloadedSaveArea(
+    llvm::Module &module, llvm::StringRef name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (name + ".sink").str());
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::ExternalLinkage, name, module);
+  attachPromotedVarArgLayout(*function, /*fixedGp=*/6,
+                             /*saveAreaOffset=*/224,
+                             /*vaListOffset=*/96);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *reg =
+      llvm::BasicBlock::Create(context, "reg", function);
+  llvm::BasicBlock *stack =
+      llvm::BasicBlock::Create(context, "stack", function);
+  llvm::BasicBlock *join =
+      llvm::BasicBlock::Create(context, "join", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 400), nullptr, "frame");
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *ovfInitial = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 16), "ovf.initial");
+  emitPromotedVaStart(module, builder,
+                      emitFramePointer(builder, frame, 96));
+  llvm::LoadInst *regSaveLoad = builder.CreateLoad(
+      i64Type, emitFramePointer(builder, frame, 112), "reg.save");
+  builder.CreateBr(header);
+
+  builder.SetInsertPoint(header);
+  auto *gpPhi = builder.CreatePHI(i32Type, 2, "gp.phi");
+  auto *ovfPhi = builder.CreatePHI(i64Type, 2, "ovf.phi");
+  gpPhi->addIncoming(llvm::ConstantInt::get(i32Type, 48), entry);
+  ovfPhi->addIncoming(ovfInitial, entry);
+  llvm::Value *limit = builder.CreateICmpUGT(
+      gpPhi, llvm::ConstantInt::get(i32Type, 47));
+  builder.CreateCondBr(limit, stack, reg);
+
+  builder.SetInsertPoint(reg);
+  llvm::Value *gpNext = builder.CreateAdd(
+      gpPhi, llvm::ConstantInt::get(i32Type, 8), "gp.next");
+  llvm::Value *gpWide = builder.CreateZExt(gpPhi, i64Type, "gp.wide");
+  llvm::Value *regAddress =
+      builder.CreateAdd(regSaveLoad, gpWide, "reg.addr");
+  llvm::Value *regLow =
+      builder.CreateTrunc(regAddress, i32Type, "reg.low");
+  llvm::Value *regHighShift = builder.CreateLShr(
+      regAddress, llvm::ConstantInt::get(i64Type, 32), "reg.high.shift");
+  llvm::Value *regHigh =
+      builder.CreateTrunc(regHighShift, i32Type, "reg.high");
+  builder.CreateBr(join);
+
+  builder.SetInsertPoint(stack);
+  llvm::Value *ovfNext = builder.CreateAdd(
+      ovfPhi, llvm::ConstantInt::get(i64Type, 8), "ovf.next");
+  llvm::Value *stackLow =
+      builder.CreateTrunc(ovfPhi, i32Type, "stack.low");
+  llvm::Value *stackHighShift = builder.CreateLShr(
+      ovfPhi, llvm::ConstantInt::get(i64Type, 32), "stack.high.shift");
+  llvm::Value *stackHigh =
+      builder.CreateTrunc(stackHighShift, i32Type, "stack.high");
+  builder.CreateBr(join);
+
+  builder.SetInsertPoint(join);
+  auto *addressLow = builder.CreatePHI(i32Type, 2, "address.low");
+  auto *addressHigh = builder.CreatePHI(i32Type, 2, "address.high");
+  auto *gpLatch = builder.CreatePHI(i32Type, 2, "gp.latch");
+  auto *ovfLatch = builder.CreatePHI(i64Type, 2, "ovf.latch");
+  addressLow->addIncoming(regLow, reg);
+  addressLow->addIncoming(stackLow, stack);
+  addressHigh->addIncoming(regHigh, reg);
+  addressHigh->addIncoming(stackHigh, stack);
+  gpLatch->addIncoming(gpNext, reg);
+  gpLatch->addIncoming(gpPhi, stack);
+  ovfLatch->addIncoming(ovfPhi, reg);
+  ovfLatch->addIncoming(ovfNext, stack);
+  llvm::Value *wideLow =
+      builder.CreateZExt(addressLow, i64Type, "address.low.wide");
+  llvm::Value *wideHigh =
+      builder.CreateZExt(addressHigh, i64Type, "address.high.wide");
+  llvm::Value *shiftedHigh = builder.CreateShl(
+      wideHigh, llvm::ConstantInt::get(i64Type, 32),
+      "address.high.shift");
+  llvm::Value *address =
+      builder.CreateOr(wideLow, shiftedHigh, "address");
+  if (auto *disjoint =
+          llvm::dyn_cast<llvm::PossiblyDisjointInst>(address)) {
+    disjoint->setIsDisjoint(true);
+  }
+  llvm::Value *addressPointer =
+      builder.CreateIntToPtr(address, ptrType, "address.ptr");
+  llvm::LoadInst *value =
+      builder.CreateLoad(i64Type, addressPointer, "va.value");
+  builder.CreateStore(value, sink);
+  gpPhi->addIncoming(gpLatch, join);
+  ovfPhi->addIncoming(ovfLatch, join);
+  llvm::Value *finished = builder.CreateICmpEQ(
+      value, llvm::ConstantInt::get(i64Type, 0), "finished");
+  builder.CreateCondBr(finished, exit, header);
+
+  builder.SetInsertPoint(exit);
+  builder.CreateStore(gpLatch, emitFramePointer(builder, frame, 96));
+  builder.CreateStore(ovfLatch, emitFramePointer(builder, frame, 104));
+  builder.CreateRetVoid();
+
+  return PromotedVaArgFixture{function, frame, rsp};
+}
+
+bool testRegisterPromotedVaArgLoopReloadsRegSaveAreaFromVaList() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-promoted-vaarg-reload-save-area", context);
+  PromotedVaArgFixture fixture = buildPromotedVaArgReloadedSaveArea(
+      module, "promoted_reload_save_area");
+  uint64_t folded = notdec::bin2llvm::foldManualVaArgSequences(module);
+  unsigned vaArgs = 0;
+  bool rspLoadRemains = false;
+  bool regSaveLoadRemains = false;
+  for (llvm::Instruction &instruction :
+       llvm::instructions(*fixture.Function)) {
+    if (llvm::isa<llvm::VAArgInst>(instruction)) {
+      ++vaArgs;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+    if (load == nullptr) {
+      continue;
+    }
+    if (load->getPointerOperand()->stripPointerCasts() == fixture.Rsp) {
+      rspLoadRemains = true;
+    }
+    auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+        load->getPointerOperand()->stripPointerCasts());
+    if (gep == nullptr || gep->getNumOperands() != 2 ||
+        gep->getPointerOperand()->stripPointerCasts() != fixture.Frame) {
+      continue;
+    }
+    auto *index = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+    if (index != nullptr && index->getZExtValue() == 112) {
+      regSaveLoadRemains = true;
+    }
+  }
+  return expect(folded == 1,
+                "va_list+16 reg_save_area reload was not folded") &&
+         expect(vaArgs == 1,
+                "reg_save_area reload did not produce one va_arg") &&
+         expect(!rspLoadRemains,
+                "reg_save_area reload left the RSP read alive") &&
+         expect(!regSaveLoadRemains,
+                "reg_save_area reload load survived the fold") &&
+         expect(!frameRangeStoreRemains(*fixture.Function, fixture.Frame, 96,
+                                        120),
+                "reg_save_area reload writeback stores survived") &&
+         verifyOk(module,
+                  "module failed verifier after reg_save_area reload fold");
+}
+
+PromotedVaArgFixture buildPromotedVaArgSplitCounters(
+    llvm::Module &module, llvm::StringRef name) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i24Type = llvm::Type::getIntNTy(context, 24);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *rsp = createRegisterGlobal(module, "RSP");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      (name + ".sink").str());
+  llvm::Function *function = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::InternalLinkage, name, module);
+  attachPromotedVarArgLayout(*function, /*fixedGp=*/4,
+                             /*saveAreaOffset=*/224,
+                             /*vaListOffset=*/96);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::BasicBlock *header =
+      llvm::BasicBlock::Create(context, "header", function);
+  llvm::BasicBlock *reg =
+      llvm::BasicBlock::Create(context, "reg", function);
+  llvm::BasicBlock *stack =
+      llvm::BasicBlock::Create(context, "stack", function);
+  llvm::BasicBlock *join =
+      llvm::BasicBlock::Create(context, "join", function);
+  llvm::BasicBlock *exit =
+      llvm::BasicBlock::Create(context, "exit", function);
+
+  llvm::IRBuilder<> builder(entry);
+  auto *frame = builder.CreateAlloca(
+      llvm::ArrayType::get(i8Type, 400), nullptr, "frame");
+  llvm::LoadInst *rspEntry =
+      loadRegister(builder, rsp, "RSP", "RSP.entry");
+  llvm::Value *ovfInitial = builder.CreateAdd(
+      rspEntry, llvm::ConstantInt::get(i64Type, 8), "ovf.initial");
+  llvm::Value *saveInteger = builder.CreatePtrToInt(
+      emitFramePointer(builder, frame, 224), i64Type, "save.int");
+  emitPromotedVaStart(module, builder,
+                      emitFramePointer(builder, frame, 96));
+  builder.CreateBr(header);
+
+  builder.SetInsertPoint(header);
+  auto *gp8 = builder.CreatePHI(i8Type, 2, "gp.8");
+  auto *gp24 = builder.CreatePHI(i24Type, 2, "gp.24");
+  auto *ovf8 = builder.CreatePHI(i8Type, 2, "ovf.8");
+  auto *ovf24 = builder.CreatePHI(i24Type, 2, "ovf.24");
+  auto *ovf32 = builder.CreatePHI(i32Type, 2, "ovf.32");
+  gp8->addIncoming(llvm::ConstantInt::get(i8Type, 32), entry);
+  gp24->addIncoming(llvm::ConstantInt::get(i24Type, 0), entry);
+  llvm::Value *initialOvf8 =
+      builder.CreateTrunc(ovfInitial, i8Type, "ovf.init.8");
+  llvm::Value *initialOvf24Shift = builder.CreateLShr(
+      ovfInitial, llvm::ConstantInt::get(i64Type, 8), "ovf.init.shr.8");
+  llvm::Value *initialOvf24 =
+      builder.CreateTrunc(initialOvf24Shift, i24Type, "ovf.init.24");
+  llvm::Value *initialOvf32Shift = builder.CreateLShr(
+      ovfInitial, llvm::ConstantInt::get(i64Type, 32), "ovf.init.shr.32");
+  llvm::Value *initialOvf32 =
+      builder.CreateTrunc(initialOvf32Shift, i32Type, "ovf.init.32");
+  ovf8->addIncoming(initialOvf8, entry);
+  ovf24->addIncoming(initialOvf24, entry);
+  ovf32->addIncoming(initialOvf32, entry);
+  llvm::Value *gpWide24 = builder.CreateZExt(gp24, i32Type, "gp.24.wide");
+  llvm::Value *gpShift24 = builder.CreateShl(
+      gpWide24, llvm::ConstantInt::get(i32Type, 8), "gp.24.shift");
+  llvm::Value *gpWide8 = builder.CreateZExt(gp8, i32Type, "gp.8.wide");
+  llvm::Value *gpHeader = builder.CreateOr(
+      gpShift24, gpWide8, "gp.header");
+  llvm::Value *limit = builder.CreateICmpUGT(
+      gpHeader, llvm::ConstantInt::get(i32Type, 47));
+  builder.CreateCondBr(limit, stack, reg);
+
+  builder.SetInsertPoint(reg);
+  llvm::Value *gpRegWide24 =
+      builder.CreateZExt(gp24, i32Type, "gp.reg.24.wide");
+  llvm::Value *gpRegShift24 = builder.CreateShl(
+      gpRegWide24, llvm::ConstantInt::get(i32Type, 8),
+      "gp.reg.24.shift");
+  llvm::Value *gpRegWide8 =
+      builder.CreateZExt(gp8, i32Type, "gp.reg.8.wide");
+  llvm::Value *gpReg = builder.CreateOr(
+      gpRegShift24, gpRegWide8, "gp.reg");
+  llvm::Value *gpNext = builder.CreateAdd(
+      gpReg, llvm::ConstantInt::get(i32Type, 8), "gp.next");
+  llvm::Value *gpNext8 =
+      builder.CreateTrunc(gpNext, i8Type, "gp.next.8");
+  llvm::Value *gpNext24Shift = builder.CreateLShr(
+      gpNext, llvm::ConstantInt::get(i32Type, 8), "gp.next.shr.8");
+  llvm::Value *gpNext24 =
+      builder.CreateTrunc(gpNext24Shift, i24Type, "gp.next.24");
+  llvm::Value *gpRegWide = builder.CreateZExt(
+      gpReg, i64Type, "gp.reg.wide");
+  llvm::Value *regAddress =
+      builder.CreateAdd(saveInteger, gpRegWide, "reg.addr");
+  llvm::Value *regLow =
+      builder.CreateTrunc(regAddress, i32Type, "reg.low");
+  llvm::Value *regHighShift = builder.CreateLShr(
+      regAddress, llvm::ConstantInt::get(i64Type, 32), "reg.high.shift");
+  llvm::Value *regHigh =
+      builder.CreateTrunc(regHighShift, i32Type, "reg.high");
+  builder.CreateBr(join);
+
+  builder.SetInsertPoint(stack);
+  llvm::Value *ovfLowWide24 = builder.CreateZExt(
+      ovf24, i64Type, "ovf.low.24.wide");
+  llvm::Value *ovfLowShift24 = builder.CreateShl(
+      ovfLowWide24, llvm::ConstantInt::get(i64Type, 8),
+      "ovf.low.24.shift");
+  llvm::Value *ovfLowWide8 = builder.CreateZExt(
+      ovf8, i64Type, "ovf.low.8.wide");
+  llvm::Value *ovfLowWide = builder.CreateOr(
+      ovfLowShift24, ovfLowWide8, "ovf.low.wide");
+  llvm::Value *ovfWide32 = builder.CreateZExt(
+      ovf32, i64Type, "ovf.32.wide");
+  llvm::Value *ovfShift32 = builder.CreateShl(
+      ovfWide32, llvm::ConstantInt::get(i64Type, 32), "ovf.32.shift");
+  llvm::Value *ovfFull = builder.CreateOr(
+      ovfLowWide, ovfShift32, "ovf.full");
+  llvm::Value *ovfNext = builder.CreateAdd(
+      ovfFull, llvm::ConstantInt::get(i64Type, 8), "ovf.next");
+  llvm::Value *ovfNext8 =
+      builder.CreateTrunc(ovfNext, i8Type, "ovf.next.8");
+  llvm::Value *ovfNext24Shift = builder.CreateLShr(
+      ovfNext, llvm::ConstantInt::get(i64Type, 8), "ovf.next.shr.8");
+  llvm::Value *ovfNext24 =
+      builder.CreateTrunc(ovfNext24Shift, i24Type, "ovf.next.24");
+  llvm::Value *ovfNext32Shift = builder.CreateLShr(
+      ovfNext, llvm::ConstantInt::get(i64Type, 32), "ovf.next.shr.32");
+  llvm::Value *ovfNext32 =
+      builder.CreateTrunc(ovfNext32Shift, i32Type, "ovf.next.32");
+  llvm::Value *ovfLow =
+      builder.CreateTrunc(ovfLowWide, i32Type, "ovf.low");
+  builder.CreateBr(join);
+
+  builder.SetInsertPoint(join);
+  auto *addressLow = builder.CreatePHI(i32Type, 2, "address.low");
+  auto *addressHigh = builder.CreatePHI(i32Type, 2, "address.high");
+  auto *gpLatch8 = builder.CreatePHI(i8Type, 2, "gp.latch.8");
+  auto *gpLatch24 = builder.CreatePHI(i24Type, 2, "gp.latch.24");
+  auto *ovfLatch8 = builder.CreatePHI(i8Type, 2, "ovf.latch.8");
+  auto *ovfLatch24 = builder.CreatePHI(i24Type, 2, "ovf.latch.24");
+  auto *ovfLatch32 = builder.CreatePHI(i32Type, 2, "ovf.latch.32");
+  addressLow->addIncoming(regLow, reg);
+  addressLow->addIncoming(ovfLow, stack);
+  addressHigh->addIncoming(regHigh, reg);
+  addressHigh->addIncoming(ovf32, stack);
+  gpLatch8->addIncoming(gpNext8, reg);
+  gpLatch8->addIncoming(gp8, stack);
+  gpLatch24->addIncoming(gpNext24, reg);
+  gpLatch24->addIncoming(gp24, stack);
+  ovfLatch8->addIncoming(ovf8, reg);
+  ovfLatch8->addIncoming(ovfNext8, stack);
+  ovfLatch24->addIncoming(ovf24, reg);
+  ovfLatch24->addIncoming(ovfNext24, stack);
+  ovfLatch32->addIncoming(ovf32, reg);
+  ovfLatch32->addIncoming(ovfNext32, stack);
+  gp8->addIncoming(gpLatch8, join);
+  gp24->addIncoming(gpLatch24, join);
+  ovf8->addIncoming(ovfLatch8, join);
+  ovf24->addIncoming(ovfLatch24, join);
+  ovf32->addIncoming(ovfLatch32, join);
+  llvm::Value *wideLow =
+      builder.CreateZExt(addressLow, i64Type, "address.low.wide");
+  llvm::Value *wideHigh =
+      builder.CreateZExt(addressHigh, i64Type, "address.high.wide");
+  llvm::Value *shiftedHigh = builder.CreateShl(
+      wideHigh, llvm::ConstantInt::get(i64Type, 32),
+      "address.high.shift");
+  llvm::Value *address =
+      builder.CreateOr(wideLow, shiftedHigh, "address");
+  if (auto *disjoint =
+          llvm::dyn_cast<llvm::PossiblyDisjointInst>(address)) {
+    disjoint->setIsDisjoint(true);
+  }
+  llvm::Value *addressPointer =
+      builder.CreateIntToPtr(address, ptrType, "address.ptr");
+  llvm::LoadInst *value =
+      builder.CreateLoad(i64Type, addressPointer, "va.value");
+  builder.CreateStore(value, sink);
+  llvm::Value *finished = builder.CreateICmpEQ(
+      value, llvm::ConstantInt::get(i64Type, 0), "finished");
+  builder.CreateCondBr(finished, exit, header);
+
+  builder.SetInsertPoint(exit);
+  llvm::Value *gpOut24 = builder.CreateZExt(
+      gpLatch24, i32Type, "gp.out.24.wide");
+  llvm::Value *gpOutShift = builder.CreateShl(
+      gpOut24, llvm::ConstantInt::get(i32Type, 8), "gp.out.24.shift");
+  llvm::Value *gpOut8 = builder.CreateZExt(
+      gpLatch8, i32Type, "gp.out.8.wide");
+  llvm::Value *gpOut =
+      builder.CreateOr(gpOutShift, gpOut8, "gp.out");
+  builder.CreateStore(gpOut, emitFramePointer(builder, frame, 96));
+  llvm::Value *ovfOut24 = builder.CreateZExt(
+      ovfLatch24, i64Type, "ovf.out.24.wide");
+  llvm::Value *ovfOutShift24 = builder.CreateShl(
+      ovfOut24, llvm::ConstantInt::get(i64Type, 8), "ovf.out.24.shift");
+  llvm::Value *ovfOut8 = builder.CreateZExt(
+      ovfLatch8, i64Type, "ovf.out.8.wide");
+  llvm::Value *ovfOutLow =
+      builder.CreateOr(ovfOutShift24, ovfOut8, "ovf.out.low");
+  llvm::Value *ovfOut32 = builder.CreateZExt(
+      ovfLatch32, i64Type, "ovf.out.32.wide");
+  llvm::Value *ovfOutShift32 = builder.CreateShl(
+      ovfOut32, llvm::ConstantInt::get(i64Type, 32), "ovf.out.32.shift");
+  llvm::Value *ovfOut =
+      builder.CreateOr(ovfOutLow, ovfOutShift32, "ovf.out");
+  builder.CreateStore(ovfOut, emitFramePointer(builder, frame, 104));
+  builder.CreateRetVoid();
+
+  return PromotedVaArgFixture{function, frame, rsp};
+}
+
+bool testRegisterPromotedVaArgLoopWithSplitGpAndSplitOvfPhisFoldsToVaArg() {
+  llvm::LLVMContext context;
+  llvm::Module module("register-promoted-vaarg-split-counters", context);
+  PromotedVaArgFixture fixture = buildPromotedVaArgSplitCounters(
+      module, "promoted_split_counters");
+  uint64_t folded = notdec::bin2llvm::foldManualVaArgSequences(module);
+  unsigned vaArgs = 0;
+  bool rspLoadRemains = false;
+  for (llvm::Instruction &instruction :
+       llvm::instructions(*fixture.Function)) {
+    if (llvm::isa<llvm::VAArgInst>(instruction)) {
+      ++vaArgs;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+      if (load->getPointerOperand()->stripPointerCasts() == fixture.Rsp) {
+        rspLoadRemains = true;
+      }
+    }
+  }
+  return expect(folded == 1,
+                "split gp/ovf register-promoted loop was not folded") &&
+         expect(vaArgs == 1,
+                "split gp/ovf loop did not produce one va_arg") &&
+         expect(!frameRangeStoreRemains(*fixture.Function, fixture.Frame, 96,
+                                        120),
+                "split gp/ovf writeback stores survived") &&
+         expect(!rspLoadRemains,
+                "split gp/ovf loop left the RSP read alive") &&
+         verifyOk(module,
+                  "module failed verifier after split gp/ovf va_arg fold");
+}
+
 } // namespace
 
 int main() {
@@ -2319,6 +3924,11 @@ int main() {
   ok &= testVarArgPrologueWithConflictingInitsIsRejected();
   ok &= testVarArgPrologueAllowsFoldedGpAdvanceInSeparateBlock();
   ok &= testVarArgPrologueWithFoldedGpAdvanceInSameBlockIsRejected();
+  ok &= testVarArgPrologueIgnoresCrossBlockGpOffsetBump();
+  ok &= testVarArgProloguePrefersCandidateMatchingXmmSaveArea();
+  ok &= testVarArgPrologueNoGpSavesWithUnrelatedSpillsAndXmmStores();
+  ok &= testVarArgPrologueWithPeeledGpVaArgsRewritesToVaArg();
+  ok &= testVarArgPrologueWithUnmatchedSaveAreaLoadIsRejected();
   ok &= testVarArgPrologueWithNoGpSavesIsRewritten();
   ok &= testVarArgPrologueWithSpillAndAlNoiseIsDetected();
   ok &= testVarArgPrologueWithSingleGpSaveIsDetected();
@@ -2328,6 +3938,15 @@ int main() {
   ok &= testFullSysVOverflowScratchExplicitReadIsKept();
   ok &= testVarArgPrologueBecomesVaStart();
   ok &= testManualVaArgDiamondBecomesVaArgInstruction();
+  ok &= testRegisterPromotedVaArgLoopSharedJoinFoldsToVaArg();
+  ok &= testRegisterPromotedVaArgLoopTailDuplicatedFoldsToVaArg();
+  ok &= testRegisterPromotedVaArgLoopExitPhiNextFoldsToVaArg();
+  ok &= testRegisterPromotedVaArgLoopWithEscapedOverflowIsRejected();
+  ok &= testRegisterPromotedVaArgLoopReloadsRegSaveAreaFromVaList();
+  ok &= testRegisterPromotedVaArgLoopWithSplitGpAndSplitOvfPhisFoldsToVaArg();
+  ok &= testUnrolledOverflowVaArgChainFoldsToVaArg();
+  ok &= testUnrolledOverflowVaArgChainPeeledStep0FoldsToVaArg();
+  ok &= testUnrolledOverflowVaArgChainWithUnmatchedStackLoadIsRejected();
   ok &= testInternalVarArgCallsiteNarrowsIntegerAndZeroAlFloatSlots();
   ok &= testInternalVarArgCallsiteKeepsFloatSlotWhenAlNonZero();
   ok &= testInterfacePruningDropsUnusedInternalVarArgTail();
