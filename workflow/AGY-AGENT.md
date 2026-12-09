@@ -12,15 +12,15 @@ Dispatcher 启动并行 Reviewer（或其他独立规划/编排型 Agent）时�
 
 不适合：需要人在交互界面实时逐轮拍板的开放式讨论（遇到架构级变更应由无头 Reviewer 汇报后交回 Dispatcher/用户决策）。
 
-## 2. 必须携带的代理与权限配置
+## 2. 必须携带的代理、模型与权限配置
 
-本机运行 `agy` 无头模式**必须**按如下方式显式传入代理环境变量与 `--dangerously-skip-permissions`：
+本机运行 `agy` 无头模式**必须**按如下方式显式传入代理环境变量、默认模型（`--model gemini-4-neon-high`）与 `--dangerously-skip-permissions`：
 
 ```bash
 HTTP_PROXY=socks5://172.19.193.39:7891 \
 HTTPS_PROXY=socks5://172.19.193.39:7891 \
 NO_PROXY=127.0.0.1,localhost,::1 \
-agy --dangerously-skip-permissions ...
+agy --model gemini-4-neon-high --dangerously-skip-permissions ...
 ```
 
 含义与约束：
@@ -43,7 +43,8 @@ timeout 90 env \
   HTTP_PROXY=socks5://172.19.193.39:7891 \
   HTTPS_PROXY=socks5://172.19.193.39:7891 \
   NO_PROXY=127.0.0.1,localhost,::1 \
-  agy --dangerously-skip-permissions \
+  agy --model gemini-4-neon-high \
+      --dangerously-skip-permissions \
       --disable-slash-commands \
       --output-format json \
       --print-timeout 60s \
@@ -80,7 +81,8 @@ timeout 3600 env \
   HTTP_PROXY=socks5://172.19.193.39:7891 \
   HTTPS_PROXY=socks5://172.19.193.39:7891 \
   NO_PROXY=127.0.0.1,localhost,::1 \
-  agy --dangerously-skip-permissions \
+  agy --model gemini-4-neon-high \
+      --dangerously-skip-permissions \
       --disable-slash-commands \
       --add-dir /sn640/NotDec-bin2llvm-Bench \
       --output-format stream-json \
@@ -177,7 +179,8 @@ env \
   HTTP_PROXY=socks5://172.19.193.39:7891 \
   HTTPS_PROXY=socks5://172.19.193.39:7891 \
   NO_PROXY=127.0.0.1,localhost,::1 \
-  agy --dangerously-skip-permissions \
+  agy --model gemini-4-neon-high \
+      --dangerously-skip-permissions \
       --disable-slash-commands \
       --output-format stream-json \
       -r "$CONVERSATION_ID" \
