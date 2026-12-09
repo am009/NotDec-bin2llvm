@@ -926,8 +926,12 @@ private:
     }
     bool sawCalleeSavedSave = false;
     for (llvm::Instruction &inst : F.getEntryBlock()) {
-      if (llvm::isa<llvm::CallBase>(inst)) {
-        return;
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        // notdec.*/llvm.* helper 不会截断序言；真实调用才表示序言区结束。
+        if (!isLifterHelper(*call)) {
+          return;
+        }
+        continue;
       }
       auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
       if (store == nullptr) {
@@ -1395,6 +1399,250 @@ private:
     return false;
   }
 
+  // 真实 pop 与 `mov (%rsp), %reg` 的区分：load 到寄存器写回之间必须有一次
+  // `@RSP += 8`。同一块里的第一条 pop 前面没有上一条 @RSP 写，
+  // spDeltaOfStore 只能返回 nullopt，所以再比较写回的 SP 与 load 使用的 SP。
+  bool hasPopStackAdjustment(const PopRecord &record) {
+    llvm::BasicBlock *block = record.Load->getParent();
+    if (block == nullptr || record.RegisterStore->getParent() != block) {
+      return false;
+    }
+    auto stackPointerStore =
+        [&](llvm::Instruction &inst) -> llvm::StoreInst * {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr || !isRegisterGlobal(store->getPointerOperand()) ||
+          registerNameOf(store->getPointerOperand()) != SPName) {
+        return nullptr;
+      }
+      return store;
+    };
+    auto advancesByEight = [&](llvm::StoreInst *store) {
+      std::optional<int64_t> delta = spDeltaOfStore(store);
+      if (delta && *delta == 8) {
+        return true;
+      }
+      std::optional<NativeStackAddress> before =
+          Addresses.stackPointerBefore(*record.Load);
+      std::optional<NativeStackAddress> after =
+          Addresses.addressForIntegerValue(store->getValueOperand());
+      return before && after && before->Kind == after->Kind &&
+             before->Base == after->Base &&
+             after->Offset - before->Offset == 8;
+    };
+    bool started = false;
+    bool passedRegisterStore = false;
+    for (llvm::Instruction &inst : *block) {
+      if (&inst == record.Load) {
+        started = true;
+        continue;
+      }
+      if (!started) {
+        continue;
+      }
+      if (&inst == record.RegisterStore) {
+        passedRegisterStore = true;
+        continue;
+      }
+      if (llvm::StoreInst *store = stackPointerStore(inst)) {
+        if (advancesByEight(store)) {
+          return true;
+        }
+        if (passedRegisterStore) {
+          break;
+        }
+        continue;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (isLifterHelper(*call)) {
+          continue;
+        }
+        // load 与写回之间出现真实调用，pop 序列已被打断。
+        if (!passedRegisterStore) {
+          return false;
+        }
+        break;
+      }
+      // 寄存器写回之后只允许紧邻的 SP 更新；其它指令说明 pop 序列结束。
+      if (passedRegisterStore) {
+        break;
+      }
+    }
+    return false;
+  }
+
+  // 序言补位寄存器在补位 push 之前是否被局部写过。用于 RAX 返回值的保守
+  // 保护：`mov %rbx,%rcx; push %rcx; ...; pop %rax; ret` 不能当成补位删掉。
+  bool hasLocalWriteBeforeProloguePad(llvm::StringRef registerName) {
+    if (ProloguePadPush == nullptr || registerName.empty()) {
+      return true;
+    }
+    for (llvm::Instruction &inst : F.getEntryBlock()) {
+      if (&inst == ProloguePadPush) {
+        break;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (isRegisterGlobal(store->getPointerOperand()) &&
+            registerNameOf(store->getPointerOperand()) == registerName) {
+          return true;
+        }
+        continue;
+      }
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee == nullptr || call->arg_empty() ||
+          !callee->getName().starts_with("notdec.partial_write.")) {
+        continue;
+      }
+      if (isRegisterGlobal(call->getArgOperand(0)) &&
+          registerNameOf(call->getArgOperand(0)) == registerName) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 序言补位槽的尾声回收：补位 push 自己那格在 return 前被 pop 回一个死
+  // 寄存器时，pop 与 push 是一对纯对齐操作。只有下列条件全部满足才放行：
+  //   1) 序言补位存在且未被成对定点取消；
+  //   2) pop 与该补位精确同槽，补位是唯一到达定义，且没有更早 call 截断；
+  //   3) pop 目标不是 callee-saved；
+  //   4) 确实是 pop（`@RSP += 8`），不是 `mov (%rsp), %reg`；
+  //   5) 尾声是 return，且写回到 return 之间没有真实调用、没有读该寄存器；
+  //      ABI 返回寄存器（RAX/RDX）同寄存器且未被覆写时保守保留。
+  bool isProloguePadEpilogueReclaim(
+      const PopRecord &record,
+      const llvm::SmallPtrSetImpl<llvm::StoreInst *> &defs) {
+    if (ProloguePadPush == nullptr || PadPushSet.count(ProloguePadPush) == 0) {
+      return false;
+    }
+    auto prologue = PushRecordByStore.find(ProloguePadPush);
+    if (prologue == PushRecordByStore.end() ||
+        prologue->second.Register.empty()) {
+      return false;
+    }
+    if (record.Key != prologue->second.Key || record.Blocked ||
+        defs.size() != 1 || defs.count(ProloguePadPush) == 0) {
+      return false;
+    }
+    if (CalleeSaved.count(record.Register) != 0) {
+      return false;
+    }
+    if (!hasPopStackAdjustment(record)) {
+      return false;
+    }
+
+    llvm::BasicBlock *block = record.Load->getParent();
+    llvm::Instruction *terminator = block ? block->getTerminator() : nullptr;
+    if (terminator == nullptr) {
+      return false;
+    }
+    llvm::BasicBlock *returnBlock = nullptr;
+    if (llvm::isa<llvm::ReturnInst>(terminator)) {
+      returnBlock = block;
+    } else if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator);
+               branch != nullptr && branch->isUnconditional()) {
+      // lifter 常把所有 return 汇到只含 ret 的 common.ret；穿透这种直接
+      // 跳转不会引入任何可观察行为。
+      llvm::BasicBlock *successor = branch->getSuccessor(0);
+      if (successor != nullptr &&
+          llvm::isa<llvm::ReturnInst>(successor->getTerminator())) {
+        bool onlyPhisAndRet = true;
+        for (llvm::Instruction &inst : *successor) {
+          if (!llvm::isa<llvm::PHINode>(inst) &&
+              !llvm::isa<llvm::ReturnInst>(inst)) {
+            onlyPhisAndRet = false;
+            break;
+          }
+        }
+        if (onlyPhisAndRet) {
+          returnBlock = successor;
+        }
+      }
+    }
+    if (returnBlock == nullptr) {
+      return false;
+    }
+
+    bool overwritten = false;
+    bool reachedReturn = false;
+    auto inspectEpilogue = [&](llvm::Instruction &inst) -> int {
+      if (llvm::isa<llvm::ReturnInst>(inst)) {
+        reachedReturn = true;
+        return 1;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (isRegisterGlobal(store->getPointerOperand()) &&
+            registerNameOf(store->getPointerOperand()) == record.Register &&
+            Layout.getTypeStoreSize(store->getValueOperand()->getType()) >=
+                Layout.getTypeStoreSize(
+                    record.RegisterStore->getValueOperand()->getType())) {
+          // 全宽覆写之后 pop 出来的旧值已死，后续读到的不是它。
+          overwritten = true;
+          return 1;
+        }
+        return 0;
+      }
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        if (isRegisterGlobal(load->getPointerOperand()) &&
+            registerNameOf(load->getPointerOperand()) == record.Register) {
+          return -1;
+        }
+        return 0;
+      }
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (call == nullptr) {
+        return 0;
+      }
+      if (!isLifterHelper(*call)) {
+        return -1;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee != nullptr && !call->arg_empty() &&
+          callee->getName().starts_with("notdec.partial_read.") &&
+          isRegisterGlobal(call->getArgOperand(0)) &&
+          registerNameOf(call->getArgOperand(0)) == record.Register) {
+        return -1;
+      }
+      return 0;
+    };
+    for (llvm::Instruction *inst = record.RegisterStore->getNextNode();
+         inst != nullptr && !reachedReturn; inst = inst->getNextNode()) {
+      int verdict = inspectEpilogue(*inst);
+      if (verdict < 0) {
+        return false;
+      }
+    }
+    if (!reachedReturn && returnBlock != block) {
+      for (llvm::Instruction &inst : *returnBlock) {
+        int verdict = inspectEpilogue(inst);
+        if (verdict < 0) {
+          return false;
+        }
+        if (reachedReturn) {
+          break;
+        }
+      }
+    }
+    if (!reachedReturn) {
+      return false;
+    }
+
+    if (!overwritten && (record.Register == "RAX" || record.Register == "RDX") &&
+        record.Register == prologue->second.Register) {
+      // `push %rax; ...; pop %rax; ret` / `push %rdx; ...; pop %rdx; ret`：
+      // 可能是真实保存返回值再弹回，保守保留。
+      return false;
+    }
+    if (!overwritten && record.Register == "RAX" &&
+        hasLocalWriteBeforeProloguePad(prologue->second.Register)) {
+      return false;
+    }
+    return true;
+  }
+
   // pop 的值是否可能是它自己寄存器的旧值：看“到达 pop 的那些 call”处该槽的
   // 到达定义里有没有同寄存器的非补位 push。补位 push、常量、别的寄存器都说明
   // pop 的目标寄存器是死的，可以删。没有 call 时看 pop 自己的到达定义（本地
@@ -1503,6 +1751,14 @@ private:
         }
       }
       if (!inOutgoingRegion) {
+        // 序言补位槽不在任何调用点的 outgoing 区里，但它的尾声 pop 仍然是
+        // 可与序言 push 成对消除的纯对齐操作。
+        if (isProloguePadEpilogueReclaim(record, defs)) {
+          tracePop("rewrite=prologue-reclaim", reaching.Calls.size(),
+                   defs.size());
+          record.Rewrite = true;
+          continue;
+        }
         ++Summary.ReclaimNonOutgoingKept;
         tracePop("keep=non-outgoing", reaching.Calls.size(), defs.size());
         continue;

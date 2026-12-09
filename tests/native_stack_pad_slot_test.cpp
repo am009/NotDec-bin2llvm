@@ -2,6 +2,7 @@
 #include "notdec-bin2llvm/passes/stack/NativeStackPadSlot.h"
 
 #include "notdec-bin2llvm/abi/NativeAbi.h"
+#include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -203,6 +204,18 @@ void popRegister(llvm::IRBuilder<> &builder, llvm::GlobalVariable *rsp,
   llvm::Value *next = builder.CreateAdd(sp, builder.getInt64(8));
   builder.CreateStore(next, rsp);
   builder.CreateStore(popped, reg);
+}
+
+// Lifter 的窄寄存器写：`notdec.partial_write.i64.i32(@REG, value, 0)`。
+void partialWriteLow32(llvm::IRBuilder<> &builder, llvm::GlobalVariable *reg,
+                       uint32_t value) {
+  llvm::Module *module = builder.GetInsertBlock()->getModule();
+  llvm::Function *callee =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          *module, llvm::PointerType::get(builder.getContext(), 0),
+          builder.getInt32Ty(), 64, 32);
+  builder.CreateCall(callee, {reg, builder.getInt32(value),
+                              builder.getInt64(0)});
 }
 
 size_t countStoresTo(llvm::Function &function, llvm::GlobalVariable *global) {
@@ -439,6 +452,267 @@ void testStackTopLocalReloadKept() {
   check(countStoresTo(*caller, r11) == 1, "register write stays");
   check(!llvm::verifyModule(module, &llvm::errs()),
         "module verifies after the pass");
+}
+
+// 正例 1：callee-saved 保存后的 lifter helper 不能截断序言扫描。
+// `push %rcx` 的补位与尾声 `pop %rdx` 必须成对消除。
+void testProloguePadAfterLifterHelper() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-helper", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "callee0", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_helper_pad", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  // push %rbx（callee-saved 真实保存）
+  pushRegister(builder, rsp, rbx);
+  // xor %edi,%edi 提升出的 helper，旧实现会在这里提前 return。
+  partialWriteLow32(builder, rdi, 0);
+  // push %rcx（序言补位）
+  pushRegister(builder, rsp, rcx);
+  builder.CreateCall(callee);
+  // pop %rdx（回收补位槽）+ pop %rbx（真实 restore）
+  popRegister(builder, rsp, rdx);
+  popRegister(builder, rsp, rbx);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1,
+        "helper call does not hide the prologue pad");
+  check(summary.ProloguePadsRewritten == 1, "prologue pad rewritten");
+  check(summary.ReclaimLoadsRewritten == 1,
+        "prologue pad epilogue pop rewritten");
+  check(summary.PairUnmarkedPushes == 0,
+        "prologue pad push stays paired with its pop");
+  check(countLoadsOf(*function, rcx) == 0, "pad register read removed");
+  check(countStoresTo(*function, rdx) == 0, "pad pop register write removed");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "helper prologue module verifies after the pass");
+}
+
+// 正例 2：`push %rdx` 后尾声 `pop %rax`。异寄存器且 RAX 在尾声未被覆写时，
+// 只要补位寄存器 RDX 在序言补位前没有局部写入，就按补位对安全消除。
+void testProloguePadDifferentRegisterEpilogue() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-other-reg", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "callee0", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_other_reg", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  pushRegister(builder, rsp, rbx);
+  pushRegister(builder, rsp, rdx);
+  builder.CreateCall(callee);
+  popRegister(builder, rsp, rax);
+  popRegister(builder, rsp, rbx);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1, "other-register prologue pad found");
+  check(summary.ProloguePadsRewritten == 1,
+        "other-register prologue pad rewritten");
+  check(summary.ReclaimLoadsRewritten == 1,
+        "other-register epilogue pop rewritten");
+  check(countLoadsOf(*function, rdx) == 0, "pad register read removed");
+  check(countStoresTo(*function, rax) == 0, "pop register write removed");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "other-register prologue module verifies after the pass");
+}
+
+// 负例 1：`push %rcx` / `pop %rdx`，但 ret 前读 @RDX，pop 值不是死值。
+// 拒绝 pop 后成对定点必须撤销序言 push。
+void testProloguePadEpilogueRegReadKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-reg-read", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "callee0", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_reg_read", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  pushRegister(builder, rsp, rbx);
+  pushRegister(builder, rsp, rcx);
+  builder.CreateCall(callee);
+  popRegister(builder, rsp, rdx);
+  // pop 出来的 RDX 在 ret 前还要用：不能当死值删掉。
+  builder.CreateStore(builder.CreateLoad(i64, rdx), rdi);
+  popRegister(builder, rsp, rbx);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1, "prologue pad still found");
+  check(summary.ReclaimLoadsRewritten == 0,
+        "pop feeding a live register read is kept");
+  check(summary.ProloguePadsRewritten == 0,
+        "kept pop forces the paired prologue push to stay");
+  check(summary.PairUnmarkedPushes == 1,
+        "pair fixpoint unmarks the push whose pop is kept");
+  check(countLoadsOf(*function, rcx) == 1, "pad push register read stays");
+  check(countStoresTo(*function, rdx) == 1, "pop register write stays");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "live-register epilogue module verifies after the pass");
+}
+
+// 负例 2：`push %rax` / `pop %rax`，同寄存器且 RAX 是 ABI 返回寄存器，
+// 尾声未覆写：可能是真实保存返回值再弹回，保守拒绝。
+void testProloguePadSameReturnRegisterKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-return-reg", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "callee0", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_return_reg", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  pushRegister(builder, rsp, rbx);
+  pushRegister(builder, rsp, rax);
+  builder.CreateCall(callee);
+  popRegister(builder, rsp, rax);
+  popRegister(builder, rsp, rbx);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1, "return-register pad still found");
+  check(summary.ReclaimLoadsRewritten == 0,
+        "same return-register pop is kept conservatively");
+  check(summary.ProloguePadsRewritten == 0,
+        "same return-register push stays paired");
+  check(summary.PairUnmarkedPushes == 1,
+        "pair fixpoint unmarks the return-register push");
+  check(countLoadsOf(*function, rax) == 1, "return-register read stays");
+  check(countStoresTo(*function, rax) == 1, "return-register write stays");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "return-register module verifies after the pass");
+}
+
+// 负例 3：`mov (%rsp), %rdx` 形态的栈顶 load 没有 `@RSP += 8`，
+// 不是 pop，必须和序言 push 一起保留。
+void testProloguePadEpilogueLocalReloadKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-prologue-local-reload", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rbx = createRegisterGlobal(module, "RBX");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RDI");
+  attachAbi(module);
+
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *callee = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "callee0", module);
+  llvm::BasicBlock *calleeEntry =
+      llvm::BasicBlock::Create(context, "entry", callee);
+  llvm::IRBuilder<> calleeBuilder(calleeEntry);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *function = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "prologue_local_reload", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  auto *pointerType = llvm::PointerType::get(context, 0);
+  pushRegister(builder, rsp, rbx);
+  pushRegister(builder, rsp, rcx);
+  builder.CreateCall(callee);
+  // mov (%rsp),%rdx：只读栈顶，没有 pop 的 SP 回收。
+  llvm::Value *sp = builder.CreateLoad(i64, rsp);
+  llvm::Value *reloaded =
+      builder.CreateLoad(i64, builder.CreateIntToPtr(sp, pointerType));
+  builder.CreateStore(reloaded, rdx);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ProloguePadsFound == 1, "local-reload pad still found");
+  check(summary.ReclaimLoadsFound == 1, "local reload is a raw candidate");
+  check(summary.ReclaimLoadsRewritten == 0,
+        "stack-top load without RSP+8 is not a pop");
+  check(summary.ProloguePadsRewritten == 0,
+        "local reload keeps the associated prologue push");
+  check(summary.PairUnmarkedPushes == 1,
+        "pair fixpoint unmarks the push behind a local reload");
+  check(countLoadsOf(*function, rcx) == 1, "pad register read stays");
+  check(countStoresTo(*function, rdx) == 1, "local reload write stays");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "local-reload prologue module verifies after the pass");
 }
 
 // D=16（两个栈参数、没有补位槽）：outgoing 区仍然要登记，
@@ -967,6 +1241,11 @@ int main() {
   testProloguePad();
   testSameRegisterSpillKept();
   testStackTopLocalReloadKept();
+  testProloguePadAfterLifterHelper();
+  testProloguePadDifferentRegisterEpilogue();
+  testProloguePadEpilogueRegReadKept();
+  testProloguePadSameReturnRegisterKept();
+  testProloguePadEpilogueLocalReloadKept();
   testOutgoingArgSlotReclaim();
   testStatisticsOnly();
   testCrossBlockPad();
