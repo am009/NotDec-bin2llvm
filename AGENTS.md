@@ -9,6 +9,7 @@
 - 多 Agent 并行工作流提示词与调用规范见 `workflow/`：`workflow/Dispatcher.md`（分诊建档与派发）、`workflow/Reviewer.md`（根因分析、规划、驱动 `dsh` 与审核合流）、`workflow/AGY-AGENT.md`（无头 `agy -p` 启动规范）、`workflow/DSH-AGENT.md`（无头 `dsh` 执行规范）。
 - 我们的项目本身就是希望它能够和 AI 交互，其实也就是提供一些命令行的人工接口，去输入一些代码自身的语义信息。比如说函数、外部函数的参数数量、调用约定，以及变参函数的每个调用点的具体参数量等。从这个角度可以去分析一下hexx64里面的二进制语义，然后针对这种分析不出来的情况，可以输入一些信息进去。
 - 因为一个问题可以会导致对某个寄存器的需求透传出去，导致大量其他的寄存器读。所以不能随便找到一个寄存器读就开始分析，大概率分析不到根因，注意要使用AGENTS.md里面介绍的RegisterReadProvenance的--register-read-audit --register-read-trace功能。
+- /sn640/NotDec-bin2llvm-Bench/README.md 这里是当前主要针对性推进和修复的Benchmarks的存放位置。
 
 ### 术语
 
