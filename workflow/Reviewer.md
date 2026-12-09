@@ -32,7 +32,7 @@
    - 按 `AGENTS.md` 轻量分级验收原则，拆分为 1 个或多个聚焦工单。
 
 ### 阶段 C：委派 `dsh` 执行与交互迭代（纯 Bug 修复路径；若需架构审批也可先只写完规划或视情况停在阶段 D 情况 2）
-1. 严格遵循 `workflow/DSH-AGENT.md`（使用 §6.2 已验证的稳定命令模板，携带 `env -u LD_PRELOAD` 与 `--patch /home/wjk/.dsh/profiles/web/cordis.patch.yml`）；
+1. 严格遵循 `workflow/DSH-AGENT.md`（调用 `dsh` 时务必使用 `env -u LD_PRELOAD -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY` 清除从 `agy` 继承的 `socks5://` 代理与预加载变量，并先确保 `dsh` 预检通过）；
 2. 在工单中明确：
    - 工作目录为 `$WT`（先 `cd "$WT"`）；
    - 允许修改的文件范围与精确行号段；

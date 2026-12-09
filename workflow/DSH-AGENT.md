@@ -41,7 +41,8 @@
 在连续委派多个工单之前，先做一次只读预检，避免环境/凭据问题浪费规划与等待时间：
 
     command -v dsh && dsh --version
-    timeout 60 dsh --profile headless \
+    timeout 60 env -u LD_PRELOAD -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY \
+      dsh --profile headless \
       --permission-mode danger-full-access \
       --json "只回答 OK，不要调用任何工具，不要修改任何文件。" \
       > /tmp/dsh-ping.jsonl 2> /tmp/dsh-ping.err
@@ -126,8 +127,9 @@
 ### 6.2 本机已验证稳定调用模板
 
 ```bash
-timeout 1800 env -u LD_PRELOAD dsh --profile headless \
-  --patch /home/wjk/.dsh/profiles/web/cordis.patch.yml \
+timeout 1800 env -u LD_PRELOAD -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY \
+  dsh --profile headless \
+  --patch /home/wjk/.dsh/profiles/headless/cordis.patch.yml \
   --permission-mode danger-full-access \
   --approval-policy never \
   --json - <<'TASK' > /tmp/dsh-task.jsonl 2> /tmp/dsh-task.err
@@ -135,7 +137,8 @@ timeout 1800 env -u LD_PRELOAD dsh --profile headless \
 TASK
 ```
 
-- 必须加 `env -u LD_PRELOAD`（避开宿主 `libproxychains.so.4` 引发的 Node TLS `ECONNRESET`）；
+- 必须加 `env -u LD_PRELOAD -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY`：一方面避开宿主 `libproxychains.so.4` 引发的 Node TLS `ECONNRESET`，另一方面清除从 `agy` 父进程继承的 `socks5://` 代理变量（`dsh` 不支持 SOCKS 代理）；
+- 若使用 `headless` profile 默认自带的 `~/.dsh/profiles/headless/cordis.patch.yml`，不需要额外指定 `--patch`；切勿直接复用已切为 `commandcode`（headless 无该适配器）的 web profile patch，否则会报 `NO_ADAPTER`；
 - 轻量单测工单用 `timeout 1200`–`1800` 即可，含 `hexx64` 整包验证的复杂工单用 `timeout 2400`。
 
 ## 7. 判读结果
@@ -239,7 +242,9 @@ TASK
 |---|---|---|
 | `command not found: dsh` | PATH 问题 | 停止，报告，不要自行安装 |
 | `dsh: <code>: <message>`，退出 1 | 凭据/配置/参数错误 | 按 code 修环境；不是任务失败 |
-| `dsh: TRANSPORT: ... ECONNRESET` | 宿主 shell 注入了 `LD_PRELOAD=libproxychains.so.4`，导致 Node.js 异步 TLS 建连失败 | 经用户确认允许直连时用 `env -u LD_PRELOAD dsh ...`，或改用 `HTTP_PROXY`/`HTTPS_PROXY` + `NODE_USE_ENV_PROXY=1` |
+| `dsh: TRANSPORT: ... ECONNRESET` | 宿主 shell 注入了 `LD_PRELOAD=libproxychains.so.4`，导致 Node.js 异步 TLS 建连失败 | 用 `env -u LD_PRELOAD -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY dsh ...` |
+| `dsh: HTTP_PROXY names a SOCKS proxy, which is not supported` | 从 `agy` 等父进程继承了 `socks5://` 代理环境变量 | 调用 `dsh` 时始终通过 `env -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY` 清除 SOCKS 代理变量 |
+| `dsh: NO_ADAPTER: no adapter registered for provider "commandcode"` | `--patch` 指向的 patch（如 web profile）将默认 provider 设为了 headless 未注册的适配器 | 改为配置 `~/.dsh/profiles/headless/cordis.patch.yml` 使用 `opencode-go` 等 headless 已注册 provider，或配置 `DEEPSEEK_API_KEY` 去掉不兼容的 `--patch` |
 | 输出空行，退出 1 | 没有产生任何 assistant 消息 | 检查任务是否为空、模型是否可用 |
 | 退出 0 但 `final.reason.kind != completed` | 轮次没正常闭合 | 按失败报告，不要重试 |
 | 退出 124 且 stderr 出现 `flush on a closed handle` | 外层 `timeout` 触发 SIGTERM，日志句柄关闭时缓冲未刷完 | 正常超时现象；按 §9 检查 `git diff` 与 `tail run.jsonl` 评估是否已完成主要工作 |
