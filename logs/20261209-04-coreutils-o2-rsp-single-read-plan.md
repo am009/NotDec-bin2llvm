@@ -43,13 +43,3 @@ python3 /sn640/NotDec-bin2llvm-Bench/scripts/run_coreutils_bench.py \
   --compiler gcc13 --opts O2,O3,Os --cases echo \
   --run-id repro-o2-rsp-read --jobs 3 --start-stage stack-frame-rewrite
 ```
-
----
-
-## 3. 根因分析与修复规划（由 Reviewer 补充）
-
-（待 Reviewer 调研后在此追加）
-
-## 4. 执行、审计与验收记录（由 Reviewer 补充）
-
-（待 Reviewer 驱动 dsh 执行并验收后在此追加）

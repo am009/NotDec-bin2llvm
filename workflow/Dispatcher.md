@@ -36,7 +36,7 @@
 
 ## 4. 问题日志文件模板（`logs/YYYYMMDD-NN-<topic>-plan.md`）
 
-为每一类问题在 `/sn640/NotDec/external/NotDec-bin2llvm/logs/` 下创建新文件，只写清问题情况与复现方式，留白后续章节给 Reviewer 补充规划与实施记录：
+为每一类问题在 `/sn640/NotDec/external/NotDec-bin2llvm/logs/` 下创建新文件，只写清问题情况与复现方式即可；不要预设后续章节标题，后面的章节安排完全由 Reviewer 自行决定并在文件末尾追加：
 
 ```markdown
 # YYYYMMDD-NN <问题简明标题>
@@ -72,16 +72,6 @@ python3 /sn640/NotDec-bin2llvm-Bench/scripts/run_coreutils_bench.py \
   --compiler <compiler> --opts <opt> --cases <name> \
   --run-id repro-<topic> --jobs 1 --start-stage <local-register-ssa|register-interface-rewrite|stack-frame-rewrite>
 ```
-
----
-
-## 3. 根因分析与修复规划（由 Reviewer 补充）
-
-（待 Reviewer 调研后在此追加）
-
-## 4. 执行、审计与验收记录（由 Reviewer 补充）
-
-（待 Reviewer 驱动 dsh 执行并验收后在此追加）
 ```
 
 ## 5. 启动 Reviewer 的标准动作

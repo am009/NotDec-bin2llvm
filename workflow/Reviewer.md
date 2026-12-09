@@ -25,7 +25,7 @@
    WT=$(/sn640/NotDec/external/NotDec-bin2llvm/scripts/get-worktree.sh allocate <branch-name>)
    echo "Assigned worktree: $WT"
    ```
-2. 在 `$WT/logs/YYYYMMDD-NN-<topic>-plan.md` 中补充完整的 **§3 根因分析与修复规划**：
+2. 在 `$WT/logs/YYYYMMDD-NN-<topic>-plan.md` 末尾追加你的根因分析与修复规划（章节结构自行组织）：
    - 明确精确的根因（引用具体文件、函数与行号）；
    - 明确**允许修改的文件白名单**与参考行号段；
    - 写清 Soundness 护栏与待补的正/负例单元测试规格；
@@ -45,7 +45,7 @@
    - 通读 `git -C "$WT" status -s` 与完整 `git -C "$WT" diff`，审查 soundness、边界条件与代码风格；
    - 独立复跑目标单元测试，以及对日志中的代表性 Bench case 做增量重跑与 `--register-read-audit` / 真实 IR 语义核对；
    - 若审计未通过：分析问题后向 `dsh` 下发新的聚焦纠偏工单（默认新开独立 session），直到完全通过。
-5. 将改动摘要、测试结果、复现 case 前后指标对比与 IR 抽检结论追加写入 `$WT/logs/YYYYMMDD-NN-<topic>-plan.md` 的 **§4 执行、审计与验收记录**，并在 `$WT` 中完成本地提交：
+5. 将改动摘要、测试结果、复现 case 前后指标对比与 IR 抽检结论追加写入 `$WT/logs/YYYYMMDD-NN-<topic>-plan.md` 末尾，并在 `$WT` 中完成本地提交：
    ```bash
    git -C "$WT" add <modified files>
    git -C "$WT" commit -m "<conventional commit message>"
