@@ -542,6 +542,14 @@ std::optional<FunctionPlan> analyzeFunction(llvm::Function &function) {
       continue;
     }
     for (const I32Store &gp : i32Stores) {
+      // va_start 的四个字段 store 由后端在同一基本块里展开；跨基本块看到的
+      // gp_offset 写更可能是后续 va_arg 的常量折叠（例如 store i32 24 推进
+      // gp_offset），把它和入口块的 fp_offset=48 配成一对会得到另一个
+      // fixed_gp，触发下面的冲突检查而放弃整个函数。只接受同块配对；同块内
+      // 仍出现多个不同 gp_offset 时，下面的 fixedGp 冲突检查继续保守拒绝。
+      if (gp.Store->getParent() != fp.Store->getParent()) {
+        continue;
+      }
       if (gp.Offset + 4 != fp.Offset || gp.Value % 8 != 0 ||
           gp.Value > GpSaveAreaSize) {
         continue;

@@ -2735,6 +2735,330 @@ bool testSelfEntryBoolReturnWithEntryLowByteKeepsFullLiveOut() {
       "low-byte entry dependency incorrectly narrowed RAX live-out", nullptr);
 }
 
+// 外部 vararg 调用点：!notdec.external_inputs 声明 fixed=3 (RDI/RSI/RDX)、
+// vararg=1。第 6 个 ABI 输入槽 R9 上的未触碰入口值（%R10.entry）不是实参
+// 证据，不能拉起 R10 的入口形参；第 4 槽 RCX 上的本地计算仍必须观察。
+bool testExternalVarArgUntouchedTailDoesNotDemandEntry() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-external-vararg-tail", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  // metadata 形状按 unit 名解析，引用到的 ABI 寄存器必须存在。
+  createRegisterGlobal(module, "RDI");
+  createRegisterGlobal(module, "RSI");
+  createRegisterGlobal(module, "RDX");
+
+  llvm::Function *error = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::ExternalLinkage, "error", module);
+
+  llvm::NamedMDNode *externalInputs =
+      module.getOrInsertNamedMetadata("notdec.external_inputs");
+  llvm::Metadata *fields[] = {
+      llvm::MDString::get(context, "callee=error"),
+      llvm::MDString::get(context, "fixed=3"),
+      llvm::MDString::get(context, "vararg=1"),
+      llvm::MDString::get(context, "maxargs=6"),
+      llvm::MDString::get(context, "inputs=R,RDI,,0,0,0,0,64,0;"
+                                   "R,RSI,,0,0,0,0,64,0;"
+                                   "R,RDX,,0,0,0,0,64,0"),
+  };
+  externalInputs->addOperand(llvm::MDNode::get(context, fields));
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "external_vararg_caller",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *r10Entry = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r10,
+      i64Type, 64, 0, nullptr, "R10.entry");
+  llvm::Value *r8Entry = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r8, i64Type,
+      64, 0, nullptr, "R8.entry");
+  llvm::Value *localArg = builder.CreateAdd(
+      r8Entry, llvm::ConstantInt::get(i64Type, 1), "RCX.local");
+  llvm::CallInst *call = builder.CreateCall(error->getFunctionType(), error);
+  constexpr uint64_t callsiteId = 1;
+  notdec::bin2llvm::setNativeRegisterCallsiteId(*call, callsiteId);
+  notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, r9, i64Type,
+      64, 0, r10Entry, "R9.call_in", callsiteId);
+  notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rcx,
+      i64Type, 64, 0, localArg, "RCX.call_in", callsiteId);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *facts = functionFacts(summary, "external_vararg_caller");
+  bool ok = expect(facts != nullptr, "external vararg caller facts missing");
+  if (facts != nullptr) {
+    const auto *r10Facts = registerFacts(*facts, "R10");
+    ok &= expect(r10Facts != nullptr && r10Facts->EntryDemanded.isZero(),
+                 "untouched external vararg tail demanded an R10 entry param");
+    const auto *r8Facts = registerFacts(*facts, "R8");
+    ok &= expect(r8Facts != nullptr && !r8Facts->EntryDemanded.isZero(),
+                 "local definition in the external vararg tail was not "
+                 "observed");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after external vararg tail");
+}
+
+// 非 vararg caller 连续两次调用内部 vararg callee（fixed_gp=1）。第二次
+// call_in(@RCX) 携带第一次调用的 call_out(@RCX)，值不是本地定义：caller
+// 不把 RCX 当形参时不能观察它，否则会把 callee 的 RCX 拉进返回槽；caller
+// 自己使用 RCX 形参时，延迟的 call_in 必须在 EntryDemanded 的 bit 0 进入
+// 形参掩码后唤醒。
+bool runInternalVarArgCallOutTailCase(bool callerUsesRcx) {
+  llvm::LLVMContext context;
+  llvm::Module module(callerUsesRcx ? "demand-internal-vararg-used"
+                                   : "demand-internal-vararg-unused",
+                      context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX"});
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "internal_vararg_tail_sink");
+
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::InternalLinkage, "internal_vararg_callee", module);
+  callee->setMetadata(
+      "notdec.vararg",
+      llvm::MDNode::get(context,
+                        {llvm::MDString::get(context, "fixed_gp=1")}));
+  {
+    llvm::IRBuilder<> cb(llvm::BasicBlock::Create(context, "entry", callee));
+    cb.CreateStore(loadRegister(cb, rdi, "RDI", "fmt"), sink);
+    // callee 写 RCX，调用点才会出现 call_out(@RCX)。
+    storeRegister(cb, rcx, llvm::ConstantInt::get(i64Type, 0x55), "RCX");
+    cb.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      callerUsesRcx ? "vararg_caller_uses_rcx" : "vararg_caller_plain",
+      module);
+  {
+    llvm::IRBuilder<> cb(llvm::BasicBlock::Create(context, "entry", caller));
+    if (callerUsesRcx) {
+      cb.CreateStore(loadRegister(cb, rcx, "RCX", "caller.rcx"), sink);
+    }
+    cb.CreateCall(callee);
+    cb.CreateCall(callee);
+    cb.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  // 局部 SSA 只为 callee 固定形参生成 call_in；这里手工补上第二次调用
+  // 携带第一次 call_out(@RCX) 的变参尾巴证据。
+  llvm::Function *calleeFn = module.getFunction("internal_vararg_callee");
+  llvm::Function *callerFn = module.getFunction(
+      callerUsesRcx ? "vararg_caller_uses_rcx" : "vararg_caller_plain");
+  std::vector<llvm::CallBase *> calleeCalls;
+  if (callerFn != nullptr && calleeFn != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*callerFn)) {
+      auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (cb != nullptr && cb->getCalledFunction() == calleeFn) {
+        calleeCalls.push_back(cb);
+      }
+    }
+  }
+  bool ok = expect(calleeFn != nullptr && callerFn != nullptr &&
+                       calleeCalls.size() == 2,
+                   "internal vararg calls were not built");
+  if (ok) {
+    uint64_t firstId =
+        notdec::bin2llvm::getNativeRegisterCallsiteId(*calleeCalls[0]);
+    uint64_t secondId =
+        notdec::bin2llvm::getNativeRegisterCallsiteId(*calleeCalls[1]);
+    llvm::Value *firstRcxCallOut = nullptr;
+    for (llvm::Instruction &inst : llvm::instructions(*callerFn)) {
+      auto *node = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (node == nullptr) {
+        continue;
+      }
+      std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+          notdec::bin2llvm::parseNativeRegisterBoundary(*node);
+      if (info &&
+          info->Kind ==
+              notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut &&
+          info->Global == rcx && info->CallsiteId == firstId) {
+        firstRcxCallOut = node;
+        break;
+      }
+    }
+    ok &= expect(firstRcxCallOut != nullptr,
+                 "first internal vararg call has no RCX call_out");
+    if (firstRcxCallOut != nullptr) {
+      llvm::IRBuilder<> callBuilder(calleeCalls[1]);
+      notdec::bin2llvm::createNativeRegisterBoundary(
+          callBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn,
+          rcx, i64Type, 64, 0, firstRcxCallOut, "RCX.call_in", secondId);
+    }
+  }
+  if (!ok) {
+    return false;
+  }
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+
+  const auto *calleeFacts =
+      functionFacts(summary, "internal_vararg_callee");
+  const auto *callerFacts =
+      functionFacts(summary, callerUsesRcx ? "vararg_caller_uses_rcx"
+                                          : "vararg_caller_plain");
+  ok &= expect(calleeFacts != nullptr && callerFacts != nullptr,
+               "internal vararg tail facts missing");
+  if (calleeFacts != nullptr) {
+    const auto *rcxFacts = registerFacts(*calleeFacts, "RCX");
+    if (callerUsesRcx) {
+      ok &= expect(rcxFacts != nullptr && !rcxFacts->LiveOut.isZero(),
+                   "deferred internal vararg call_in did not drive callee "
+                   "RCX live-out");
+    } else {
+      ok &= expect(rcxFacts == nullptr || rcxFacts->LiveOut.isZero(),
+                   "untouched internal vararg call_out tail drove callee "
+                   "RCX live-out");
+    }
+  }
+  if (callerFacts != nullptr) {
+    const auto *callerRcx = registerFacts(*callerFacts, "RCX");
+    if (callerUsesRcx) {
+      ok &= expect(callerRcx != nullptr &&
+                       !callerRcx->EntryDemanded.isZero(),
+                   "caller RCX formal was not demanded by its own use");
+    } else {
+      ok &= expect(callerRcx == nullptr ||
+                       callerRcx->EntryDemanded.isZero(),
+                   "plain caller grew an RCX entry param from the vararg tail");
+    }
+  }
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after internal vararg call_out tail");
+}
+
+bool testInternalVarArgSkipsCallOutTailWhenCallerDoesNotUseReg() {
+  bool ok = runInternalVarArgCallOutTailCase(/*callerUsesRcx=*/false);
+  ok &= runInternalVarArgCallOutTailCase(/*callerUsesRcx=*/true);
+  return ok;
+}
+
+// helper 在 RAX 返回 64 位值；caller 把 helper 的 call_out(@RAX) 跨寄存器搬进
+// call_in(@R9) 作为内部 vararg callee（fixed_gp=1）的 ... 尾巴。跨寄存器
+// CallOut 是调用者显式搬运的本地定义，必须作为初始观察值保留，否则 helper
+// 的 LiveOut(RAX) 会被误判为 0 或被截成 i32。
+bool testInternalVarArgCrossRegisterCallOutMoveIsObserved() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-internal-vararg-cross-register-callout", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  for (llvm::StringRef name : {"RSI", "RDX", "RCX", "R8"}) {
+    createRegisterGlobal(module, name.str());
+  }
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "cross_register_callout_sink");
+
+  llvm::Function *helper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "rax_value_helper", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", helper));
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax,
+        i64Type, 64, 0,
+        llvm::ConstantInt::get(i64Type, 0x1122334455667788ULL), "RAX.exit");
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*helper, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  llvm::Function *callee = llvm::Function::Create(
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, true),
+      llvm::GlobalValue::InternalLinkage, "internal_vararg_callee", module);
+  callee->setMetadata(
+      "notdec.vararg",
+      llvm::MDNode::get(context,
+                        {llvm::MDString::get(context, "fixed_gp=1")}));
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    builder.CreateStore(loadRegister(builder, rdi, "RDI", "fmt"), sink);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "cross_register_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    llvm::CallInst *helperCall = builder.CreateCall(helper);
+    constexpr uint64_t helperCallId = 0x11;
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*helperCall, helperCallId);
+    llvm::Value *callOut = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 0), "RAX.call_out",
+        helperCallId);
+    llvm::CallInst *varArgCall = builder.CreateCall(callee);
+    constexpr uint64_t varArgCallId = 0x22;
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*varArgCall, varArgCallId);
+    llvm::IRBuilder<> callInBuilder(varArgCall);
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        callInBuilder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, r9,
+        i64Type, 64, 0, callOut, "R9.call_in", varArgCallId);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  const auto *helperFacts = functionFacts(summary, "rax_value_helper");
+  bool ok = expect(helperFacts != nullptr, "RAX helper facts missing");
+  if (helperFacts != nullptr) {
+    const auto *raxFacts = registerFacts(*helperFacts, "RAX");
+    ok &= expect(raxFacts != nullptr,
+                 "RAX helper RAX facts missing");
+    ok &= expect(raxFacts != nullptr &&
+                     maskEquals(raxFacts->LiveOut, 64, ~0ULL),
+                 "cross-register call_out move did not keep the helper's full "
+                 "64-bit RAX live-out");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after cross-register call_out move");
+}
+
 } // namespace
 
 int main() {
@@ -2770,5 +3094,8 @@ int main() {
   ok &= testSelfEntryBoolReturnAndShapeNarrowsToI8();
   ok &= testSelfEntryBoolReturnOrShapeNarrowsToI8();
   ok &= testSelfEntryBoolReturnWithEntryLowByteKeepsFullLiveOut();
+  ok &= testExternalVarArgUntouchedTailDoesNotDemandEntry();
+  ok &= testInternalVarArgSkipsCallOutTailWhenCallerDoesNotUseReg();
+  ok &= testInternalVarArgCrossRegisterCallOutMoveIsObserved();
   return ok ? 0 : 1;
 }

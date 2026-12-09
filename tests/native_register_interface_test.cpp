@@ -50,6 +50,66 @@ bool moduleHasInstructionMetadata(llvm::Module &module,
   return false;
 }
 
+std::string maskHex(const llvm::APInt &mask) {
+  if (mask.getBitWidth() == 0 || mask.isZero()) {
+    return "0x0";
+  }
+  llvm::SmallVector<char, 32> text;
+  mask.toStringUnsigned(text, 16);
+  return "0x" + std::string(text.begin(), text.end());
+}
+
+void overrideRegisterSummaryMasks(llvm::Function &function,
+                                  llvm::StringRef unitName,
+                                  const llvm::APInt &mayUseEntryMask,
+                                  const llvm::APInt &mayBeEntryMask,
+                                  const llvm::APInt &mayBeDefinedMask) {
+  llvm::LLVMContext &context = function.getContext();
+  std::vector<llvm::Metadata *> units;
+  if (llvm::MDNode *summary =
+          function.getMetadata("notdec.register.summary")) {
+    for (const llvm::MDOperand &operand : summary->operands()) {
+      auto *node = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+      if (node == nullptr) {
+        continue;
+      }
+      llvm::StringRef name;
+      for (const llvm::MDOperand &field : node->operands()) {
+        auto *text = llvm::dyn_cast_or_null<llvm::MDString>(field.get());
+        if (text != nullptr && text->getString().starts_with("name=")) {
+          name = text->getString().drop_front(5);
+          break;
+        }
+      }
+      if (name != unitName) {
+        units.push_back(node);
+      }
+    }
+  }
+  auto booleanField = [](llvm::StringRef name, const llvm::APInt &mask) {
+    return (name + (mask.isZero() ? "=false" : "=true")).str();
+  };
+  llvm::Metadata *fields[] = {
+      llvm::MDString::get(context, "name=" + unitName.str()),
+      llvm::MDString::get(context,
+                          booleanField("may_use_entry", mayUseEntryMask)),
+      llvm::MDString::get(
+          context, "may_use_entry_mask=" + maskHex(mayUseEntryMask)),
+      llvm::MDString::get(context,
+                          booleanField("may_be_entry", mayBeEntryMask)),
+      llvm::MDString::get(
+          context, "may_be_entry_mask=" + maskHex(mayBeEntryMask)),
+      llvm::MDString::get(context,
+                          booleanField("may_be_defined", mayBeDefinedMask)),
+      llvm::MDString::get(
+          context, "may_be_defined_mask=" + maskHex(mayBeDefinedMask)),
+      llvm::MDString::get(context, "live_out=false"),
+  };
+  units.push_back(llvm::MDNode::get(context, fields));
+  function.setMetadata("notdec.register.summary",
+                       llvm::MDNode::get(context, units));
+}
+
 // 跨函数：callee 读 RDI、写 RAX；caller 用常量传参、用返回值。
 // Phase 3 之后应该是 callee(i64) -> i64、caller() 用调用返回值。
 bool testCrossFunctionInterface() {
@@ -4854,6 +4914,351 @@ bool testDouble64ZmmParamStaysDouble() {
                         "module failed verifier after double64 ZMM0 param test");
 }
 
+// 逃逸帧 soundness：把 ptrtoint(frame + 48) 作为 store value 写进 frame+32，
+// 再经该槽加载回来的地址读 frame+64。帧地址作为存储值逃逸后，frame+64 上
+// 的 RDX.entry 保存不能被 eraseDeadNativeFrameSaves 当死保存删掉。
+bool testEscapedFrameViaStoredPointerValueKeepsArgumentSaves() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-frame-stored-pointer-escape", context);
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "stored_pointer_escape_sink");
+  llvm::FunctionCallee keep = module.getOrInsertFunction(
+      "notdec.register.native_frame.keep",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false));
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  // store frame+32 与 reload 之间的不透明调用阻止 InstCombine 把 load 前向
+  // 折叠成 ptrtoint，保证“帧地址作为 store value 写进内存”真的存在。
+  llvm::Function *clobber = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage,
+      "stored_pointer_escape_clobber", module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "escaped_frame_stored_pointer", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", function));
+  auto *frameType = llvm::ArrayType::get(i8Type, 80);
+  llvm::AllocaInst *frame =
+      builder.CreateAlloca(frameType, nullptr, "notdec_stack.native");
+  builder.CreateCall(keep, {frame});
+  llvm::Value *slot64 = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 64), "rdx.save.slot");
+  builder.CreateStore(loadRegister(builder, rdx, "RDX", "rdx.entry"), slot64);
+  llvm::Value *slot48 = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 48), "pointer.slot");
+  llvm::Value *storedAddress =
+      builder.CreatePtrToInt(slot48, i64Type, "frame.pointer.value");
+  llvm::Value *slot32 = builder.CreateInBoundsGEP(
+      i8Type, frame, llvm::ConstantInt::get(i64Type, 32),
+      "pointer.save.slot");
+  builder.CreateStore(storedAddress, slot32);
+  builder.CreateCall(clobber);
+  llvm::Value *loadedAddress =
+      builder.CreateLoad(i64Type, slot32, "frame.pointer.reload");
+  llvm::Value *slot64Address = builder.CreateAdd(
+      loadedAddress, llvm::ConstantInt::get(i64Type, 16),
+      "frame.pointer.plus");
+  llvm::Value *reloaded =
+      builder.CreateLoad(i64Type,
+                         builder.CreateIntToPtr(slot64Address, ptrType),
+                         "rdx.reloaded");
+  builder.CreateStore(reloaded, sink);
+  builder.CreateRetVoid();
+
+  // 按 frame 常量偏移找 store：接口重建可能重建/简化函数体，不能只靠旧
+  // 指令指针。
+  auto storeAtFrameOffset =
+      [](llvm::Function &fn, uint64_t wanted) -> const llvm::StoreInst * {
+    for (const llvm::Instruction &inst : llvm::instructions(fn)) {
+      const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (store == nullptr) {
+        continue;
+      }
+      const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+          store->getPointerOperand());
+      if (gep == nullptr || gep->getNumOperands() < 2) {
+        continue;
+      }
+      const auto *base =
+          llvm::dyn_cast<llvm::AllocaInst>(gep->getPointerOperand());
+      if (base == nullptr || !base->hasName() ||
+          !base->getName().starts_with("notdec_stack.native")) {
+        continue;
+      }
+      const auto *index =
+          llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+      if (index != nullptr && index->getZExtValue() == wanted) {
+        return store;
+      }
+    }
+    return nullptr;
+  };
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  function = module.getFunction("escaped_frame_stored_pointer");
+  bool ok = expect(function != nullptr, "escaped frame function is missing");
+  if (function == nullptr) {
+    return false;
+  }
+  ok &= expect(storeAtFrameOffset(*function, 64) != nullptr,
+               "RDX entry save into frame+64 was not built");
+
+  notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  function = module.getFunction("escaped_frame_stored_pointer");
+  ok &= expect(function != nullptr,
+               "escaped frame function disappeared after rewrite");
+  ok &= expect(function != nullptr &&
+                   storeAtFrameOffset(*function, 64) != nullptr,
+               "argument save on a pointer-escaped frame was deleted");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after stored pointer frame escape");
+}
+
+// rewriteInternalCalls() 跑在 rewriteBodies() 之前：void() 内部 callee 体内尚未
+// 擦除的 entry/call_out 边界节点曾经被 functionReferencesGlobal 当成真实
+// 引用，导致调用点 call_in(@RAX) 被保留，随后 rewriteBody 物化出死的
+// partial_write(@RAX)。EntryObserved(RAX)==0 时 buildEntryValue 只会填 0，
+// 这些边界不能阻止调用点证据被丢弃。
+bool testVoidInternalCalleeDropsUnusedBoundaryCallInBeforeBodyRewrite() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-void-unobserved-boundary-callin", context);
+  attachTestAbiWithInputs(module, {"RDI", "RSI", "RDX", "RCX", "R8", "R9"});
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  for (llvm::StringRef name : {"RDI", "RSI", "RDX", "RCX", "R8", "R9"}) {
+    createRegisterGlobal(module, name.str());
+  }
+
+  llvm::Function *dcgettext = llvm::Function::Create(
+      llvm::FunctionType::get(ptrType, {ptrType, ptrType, i32Type}, false),
+      llvm::GlobalValue::ExternalLinkage, "dcgettext", module);
+  // caller 必须排在 callee 前面：rewriteInternalCalls() 按模块顺序处理，
+  // 先处理 caller 的调用点，callee 体内尚未擦除的 entry/call_out 边界才会
+  // 被 functionReferencesGlobal 看到（这正是要覆盖的时序）。
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "void_internal_caller",
+      module);
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "void_internal_unobserved_rax", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    builder.CreateCall(
+        dcgettext, {llvm::ConstantPointerNull::get(ptrType),
+                    llvm::ConstantPointerNull::get(ptrType),
+                    llvm::ConstantInt::get(i32Type, 0)});
+    builder.CreateRetVoid();
+  }
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    storeRegister(builder, rax,
+                  llvm::ConstantInt::get(i64Type, 0x12345678), "RAX");
+    builder.CreateCall(callee);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  callee = module.getFunction("void_internal_unobserved_rax");
+  caller = module.getFunction("void_internal_caller");
+  bool ok = expect(callee != nullptr && caller != nullptr,
+                   "void internal boundary functions are missing");
+  if (!ok) {
+    return false;
+  }
+
+  // local SSA 会把 dcgettext 的固定输入槽也写成 callee 的 call_in，从而给
+  // 这个 void() 加出 RDI/RSI/RDX 形参，绕开 newIt == NewFunctions.end()
+  // 的分支。这里只保留目标形态：入口 RAX 的 entry/call_out 残留边界，其余
+  // 边界证据擦掉，让 callee 的接口仍是 void()。
+  std::vector<llvm::CallInst *> eraseBoundaries;
+  for (llvm::Instruction &inst : llvm::instructions(*callee)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (!info) {
+      continue;
+    }
+    bool keep = info->Global == rax &&
+                (info->Kind ==
+                     notdec::bin2llvm::NativeRegisterBoundaryKind::Entry ||
+                 info->Kind ==
+                     notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut);
+    if (!keep) {
+      eraseBoundaries.push_back(call);
+    }
+  }
+  for (llvm::CallInst *call : eraseBoundaries) {
+    call->eraseFromParent();
+  }
+  // caller 的 exit(@RAX) 会让根函数把 RAX 当返回值观察，从而把 callee 也
+  // 拉成 i64 返回。这个测试只保留调用前的 call_in(@RAX) 证据，其余边界全
+  // 擦掉，让两边的接口都保持 void()。
+  std::vector<llvm::CallInst *> eraseCallerBoundaries;
+  for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call != nullptr &&
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call).has_value()) {
+      eraseCallerBoundaries.push_back(call);
+    }
+  }
+  for (llvm::CallInst *call : eraseCallerBoundaries) {
+    call->eraseFromParent();
+  }
+  // caller 是根函数；Phase 2 会为根函数注入 ABI 返回槽的出口活跃性。这里
+  // 的 RAX 写只是调用前的实参准备，不是返回值，覆盖成“从未定义”以避免
+  // caller 被改成 i64 返回而绕开 void() callee 的 internalActiveShape 分支。
+  overrideRegisterSummaryMasks(*caller, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64), llvm::APInt(64, 0));
+
+  auto findBoundary = [](llvm::Function &function,
+                         notdec::bin2llvm::NativeRegisterBoundaryKind kind,
+                         llvm::GlobalVariable *global) -> llvm::CallInst * {
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call == nullptr) {
+        continue;
+      }
+      std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+          notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+      if (info && info->Kind == kind && info->Global == global) {
+        return call;
+      }
+    }
+    return nullptr;
+  };
+  auto findCallTo = [](llvm::Function &function,
+                       llvm::Function *target) -> llvm::CallInst * {
+    for (llvm::Instruction &inst : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call != nullptr && call->getCalledFunction() == target) {
+        return call;
+      }
+    }
+    return nullptr;
+  };
+
+  // local SSA 生成/保留了 entry(@RAX) 与 dcgettext 之后的 call_out(@RAX)；
+  // 这里保证两者都存在，以便直接覆盖 body rewrite 前的残留边界形态。
+  llvm::CallInst *entry = findBoundary(
+      *callee, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rax);
+  if (entry == nullptr) {
+    llvm::IRBuilder<> builder(&*callee->getEntryBlock().getFirstInsertionPt());
+    entry = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rax,
+        i64Type, 64, 0, nullptr, "RAX.entry.unobserved");
+  }
+  llvm::CallInst *externalCall = findCallTo(*callee, dcgettext);
+  ok &= expect(externalCall != nullptr,
+               "void internal callee does not call dcgettext");
+  llvm::CallInst *callOut = findBoundary(
+      *callee, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax);
+  if (callOut == nullptr && externalCall != nullptr) {
+    uint64_t callsiteId =
+        notdec::bin2llvm::getNativeRegisterCallsiteId(*externalCall);
+    if (callsiteId == 0) {
+      callsiteId = 0x33;
+      notdec::bin2llvm::setNativeRegisterCallsiteId(*externalCall, callsiteId);
+    }
+    llvm::IRBuilder<> builder(externalCall->getNextNode());
+    callOut = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64Type, 64, 0, entry, "RAX.call_out.unobserved", callsiteId);
+  }
+  ok &= expect(callOut != nullptr,
+               "void internal callee has no unobserved call_out(@RAX)");
+
+  // caller 在写 RAX 后调用 void() callee。若 local SSA 没有为它建实参通道，
+  // 手工补上同样的 call_in(@RAX) 证据，确保测试覆盖“调用点证据已存在但
+  // callee 的入口观察位为零”的关键形态。
+  llvm::CallInst *calleeCall = findCallTo(*caller, callee);
+  ok &= expect(calleeCall != nullptr,
+               "caller does not call the void internal callee");
+  llvm::CallInst *callIn = findBoundary(
+      *caller, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rax);
+  if (callIn == nullptr && calleeCall != nullptr) {
+    uint64_t callsiteId =
+        notdec::bin2llvm::getNativeRegisterCallsiteId(*calleeCall);
+    if (callsiteId == 0) {
+      callsiteId = 0x44;
+      notdec::bin2llvm::setNativeRegisterCallsiteId(*calleeCall, callsiteId);
+    }
+    llvm::IRBuilder<> builder(calleeCall);
+    callIn = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, rax,
+        i64Type, 64, 0, llvm::ConstantInt::get(i64Type, 0x12345678),
+        "RAX.call_in", callsiteId);
+  }
+  ok &= expect(callIn != nullptr,
+               "caller has no call_in(@RAX) evidence before the void call");
+  if (!ok) {
+    return false;
+  }
+
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  callee = module.getFunction("void_internal_unobserved_rax");
+  caller = module.getFunction("void_internal_caller");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "void internal functions disappeared after rewrite");
+  if (callee != nullptr) {
+    ok &= expect(callee->getReturnType()->isVoidTy() &&
+                     callee->getFunctionType()->getNumParams() == 0,
+                 "EntryObserved==0 still produced a typed RAX parameter");
+  }
+  if (caller != nullptr) {
+    for (llvm::Instruction &inst : llvm::instructions(*caller)) {
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+        std::optional<notdec::bin2llvm::NativeRegisterPartialWriteInfo>
+            partial =
+                notdec::bin2llvm::parseNativeRegisterPartialWrite(*call);
+        if (partial && partial->Global == rax) {
+          ok &= expect(false,
+                       "unused call_in(@RAX) materialized partial_write(@RAX)");
+        }
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (store->getPointerOperand()->stripPointerCasts() == rax) {
+          ok &= expect(false,
+                       "unused call_in(@RAX) materialized store to @RAX");
+        }
+      }
+    }
+  }
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "boundary nodes survived the void internal call rewrite");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after void internal call_in drop");
+}
+
 } // namespace
 
 int main() {
@@ -4909,5 +5314,7 @@ int main() {
   ok &= testSingleLevelCallbackFieldNotTreatedAsVcall();
   ok &= testTwoLevelVcallBlockedByClobberBetweenLoadAndCall();
   ok &= testTwoLevelVcallThroughScratchRegisterStoreLoad();
+  ok &= testEscapedFrameViaStoredPointerValueKeepsArgumentSaves();
+  ok &= testVoidInternalCalleeDropsUnusedBoundaryCallInBeforeBodyRewrite();
   return ok ? 0 : 1;
 }

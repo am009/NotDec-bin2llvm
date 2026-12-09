@@ -1,5 +1,7 @@
 #include "RegisterEliminationInternal.h"
 
+#include "notdec-bin2llvm/intrinsics/NativeRegisterBoundary.h"
+
 namespace notdec::bin2llvm {
 
 std::string typeSuffix(llvm::Type &type) {
@@ -1132,6 +1134,90 @@ SignatureShape shapeForKnownExternal(
     }
   }
   return shape;
+}
+
+namespace {
+
+bool isNativeLocalDefinitionValueImpl(llvm::Value *value,
+                                      llvm::GlobalVariable *slotGlobal,
+                                      std::set<llvm::Value *> &seen) {
+  if (value == nullptr || !seen.insert(value).second) {
+    return true;
+  }
+  if (llvm::isa<llvm::Constant>(value) || llvm::isa<llvm::GlobalValue>(value)) {
+    return true;
+  }
+  if (llvm::isa<llvm::Argument>(value)) {
+    return false;
+  }
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
+    std::optional<NativeRegisterBoundaryInfo> info =
+        parseNativeRegisterBoundary(*call);
+    if (!info) {
+      return true;
+    }
+    // 跨寄存器搬运上一次调用返回值（call_out(@RAX) → call_in(@R9)）是调用者
+    // 显式写入 slotGlobal 的新值；只有同寄存器 CallOut 才是未改动的 stale
+    // clobber。Entry/Exit 等边界仍按透传处理。
+    return info->Kind == NativeRegisterBoundaryKind::CallOut &&
+           slotGlobal != nullptr && info->Global != slotGlobal;
+  }
+  if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
+    return isNativeLocalDefinitionValueImpl(cast->getOperand(0), slotGlobal,
+                                            seen);
+  }
+  if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
+    return isNativeLocalDefinitionValueImpl(freeze->getOperand(0), slotGlobal,
+                                            seen);
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (!isNativeLocalDefinitionValueImpl(incoming, slotGlobal, seen)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    return isNativeLocalDefinitionValueImpl(select->getTrueValue(), slotGlobal,
+                                            seen) &&
+           isNativeLocalDefinitionValueImpl(select->getFalseValue(), slotGlobal,
+                                            seen);
+  }
+  if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+    // 只有位型变换（掩码/位或/异或/移位）才保留“来自入口”这个事实：
+    // `and %entry, 0xff` 仍然是入口值的位段。普通算术（add/sub/mul 等）
+    // 会在本函数内产生新值，即使另一个操作数是常量，也是本地定义的实参。
+    bool constantOperand = llvm::isa<llvm::Constant>(binary->getOperand(0)) ||
+                           llvm::isa<llvm::Constant>(binary->getOperand(1));
+    switch (binary->getOpcode()) {
+    case llvm::Instruction::And:
+    case llvm::Instruction::Or:
+    case llvm::Instruction::Xor:
+    case llvm::Instruction::Shl:
+    case llvm::Instruction::LShr:
+    case llvm::Instruction::AShr:
+      if (constantOperand) {
+        llvm::Value *other = llvm::isa<llvm::Constant>(binary->getOperand(0))
+                                 ? binary->getOperand(1)
+                                 : binary->getOperand(0);
+        return isNativeLocalDefinitionValueImpl(other, slotGlobal, seen);
+      }
+      return true;
+    default:
+      return true;
+    }
+  }
+  // load / GEP / 其它指令：本函数内定义的实参值。
+  return true;
+}
+
+} // namespace
+
+bool isNativeLocalDefinitionValue(llvm::Value *value,
+                                  llvm::GlobalVariable *slotGlobal) {
+  std::set<llvm::Value *> seen;
+  return isNativeLocalDefinitionValueImpl(value, slotGlobal, seen);
 }
 
 } // namespace notdec::bin2llvm

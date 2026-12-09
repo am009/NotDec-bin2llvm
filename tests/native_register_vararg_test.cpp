@@ -1114,6 +1114,99 @@ bool testVarArgPrologueWithConflictingInitsIsRejected() {
                 "conflicting va_list inits were partially rewritten");
 }
 
+// va_arg 的 gp_offset 推进会以常量 store（如 store i32 24）出现在后续基本块，
+// 它和入口块的 fp_offset=48 不是同一个 va_start 的初始化对。旧实现把跨块的两
+// 条 store 配对，得到 fixed_gp=3 后与本块 gp_offset=16 的 fixed_gp=2 冲突，
+// 于是整函数被跳过（rpl_fcntl 类函数）。
+bool testVarArgPrologueAllowsFoldedGpAdvanceInSeparateBlock() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-folded-gp-advance", context);
+  llvm::IRBuilder<> builder(context);
+  VarArgTestFixture fixture = buildVarArgTestFixture(
+      module, "vararg_folded_gp_advance", builder);
+  // entry：手写 SysV va_list 初始化 {gp_offset=16, fp_offset=48}。
+  llvm::Value *vaList =
+      emitManualVaListInit(builder, fixture.Frame, 0, 16, 208);
+  // AL 守卫把后续指令放进 done 块：这里的 store i32 24 是 va_arg 推进
+  // gp_offset 的常量折叠，不是第二个 va_start。
+  emitVarArgAlTestAndXmmSave(builder, module, fixture.Frame, fixture.Rax,
+                             fixture.Zmm0, fixture.Zmm1, "done");
+  builder.CreateStore(
+      llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 24),
+      emitFramePointer(builder, fixture.Frame, 0));
+  builder.CreateCall(fixture.UseVaList, {vaList});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  std::optional<notdec::bin2llvm::NativeVarArgInfo> info =
+      notdec::bin2llvm::nativeVarArgInfo(*fixture.Function);
+  // 只允许删掉入口块的初始化字段；后续块里的折叠推进必须保留。
+  bool foldedAdvanceRemains =
+      countManualVaListConstantStores(*fixture.Function, 0) == 1;
+  bool detectedAndRewritten =
+      expect(summary.FunctionsDetected == 1,
+             "separate-block folded gp advance was not detected") &&
+      expect(summary.FunctionsRewritten == 1,
+             "separate-block folded gp advance was not rewritten") &&
+      expect(info.has_value() && info->FixedGp == 2,
+             "separate-block folded gp advance recovered a wrong fixed_gp") &&
+      expect(summary.VaStartCallsInserted == 1 &&
+                 countVaStartCalls(*fixture.Function) == 1,
+             "separate-block folded gp advance did not insert llvm.va_start") &&
+      expect(foldedAdvanceRemains,
+             "separate-block va_arg gp_offset advance was removed");
+  if (!detectedAndRewritten) {
+    return false;
+  }
+
+  // 此刻函数签名还不是变参，llvm.va_start 会被 verifier 拒绝；走完整 SSA
+  // 让签名带上 ...，再复用 verifyOk。
+  notdec::bin2llvm::runNativeRegisterElimination(module);
+  llvm::Function *finalFunction =
+      module.getFunction("vararg_folded_gp_advance");
+  return expect(finalFunction != nullptr,
+                "vararg function lost after folded gp advance SSA") &&
+         expect(finalFunction->isVarArg(),
+                "folded gp advance function signature is not variadic") &&
+         verifyOk(module,
+                  "module failed verifier after folded gp advance SSA");
+}
+
+// 同一个基本块里同一 gp_offset 槽先写 16、再写 24（模拟 va_arg 常量折叠没有
+// 分块的情况）仍然是两个不同的初始化常量，必须继续保守拒绝，不能因为放宽了
+// 跨块配对就接受。
+bool testVarArgPrologueWithFoldedGpAdvanceInSameBlockIsRejected() {
+  llvm::LLVMContext context;
+  llvm::Module module("vararg-rewrite-same-block-folded-gp", context);
+  llvm::IRBuilder<> builder(context);
+  VarArgTestFixture fixture =
+      buildVarArgTestFixture(module, "vararg_same_block_folded_gp", builder);
+  llvm::Value *vaList =
+      emitManualVaListInit(builder, fixture.Frame, 0, 16, 208);
+  builder.CreateStore(
+      llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 24),
+      emitFramePointer(builder, fixture.Frame, 0));
+  emitVarArgAlTestAndXmmSave(builder, module, fixture.Frame, fixture.Rax,
+                             fixture.Zmm0, fixture.Zmm1, "done");
+  builder.CreateCall(fixture.UseVaList, {vaList});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeVarArgRewriteSummary summary =
+      notdec::bin2llvm::runNativeVarArgRewrite(module);
+  return expect(summary.FunctionsDetected == 0,
+                "same-block conflicting gp_offset init was detected") &&
+         expect(summary.FunctionsRewritten == 0,
+                "same-block conflicting gp_offset init was rewritten") &&
+         expect(summary.VaStartCallsInserted == 0 &&
+                    countVaStartCalls(*fixture.Function) == 0,
+                "same-block conflicting gp_offset init inserted llvm.va_start") &&
+         expect(!notdec::bin2llvm::isNativeVarArgFunction(*fixture.Function),
+                "same-block conflicting gp_offset init attached metadata") &&
+         expect(countManualVaListConstantStores(*fixture.Function, 0) == 3,
+                "same-block conflicting gp_offset init was partially rewritten");
+}
+
 bool testVarArgPrologueWithNoGpSavesIsRewritten() {
   llvm::LLVMContext context;
   llvm::Module module("vararg-rewrite-no-gp", context);
@@ -2224,6 +2317,8 @@ int main() {
   ok &= testVarArgPrologueWithTwoInitsInOneBlockIsRewritten();
   ok &= testVarArgPrologueWithTwoVaListObjectsIsRewritten();
   ok &= testVarArgPrologueWithConflictingInitsIsRejected();
+  ok &= testVarArgPrologueAllowsFoldedGpAdvanceInSeparateBlock();
+  ok &= testVarArgPrologueWithFoldedGpAdvanceInSameBlockIsRejected();
   ok &= testVarArgPrologueWithNoGpSavesIsRewritten();
   ok &= testVarArgPrologueWithSpillAndAlNoiseIsDetected();
   ok &= testVarArgPrologueWithSingleGpSaveIsDetected();

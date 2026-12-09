@@ -380,6 +380,10 @@ public:
       OwnedPrototypes[name] = prototype;
     }
     Prototypes = &OwnedPrototypes;
+    // Phase 1 的未知外部固定前缀 / 间接调用逐点输入槽。外部 vararg 的
+    // 初始观察条件必须和 Phase 3 的 appendVarArgTails 使用同一份 shape。
+    InferredExternalShapes = readNativeExternalInputMetadata(Module);
+    IndirectCallInputs = readNativeIndirectInputMetadata(Module);
     index();
     indexFrameAccesses();
   }
@@ -1401,6 +1405,56 @@ private:
     return std::nullopt;
   }
 
+  // 外部声明在 Phase 2 的输入形状：与 Phase 3 的 gatherExternalShapes 保持
+  // 一致——已知原型优先；否则用 Phase 1 交接的 !notdec.external_inputs。
+  SignatureShape externalShapeForCall(llvm::Function &callee) {
+    SignatureShape shape;
+    if (Prototypes != nullptr &&
+        lookupNativeExternalPrototype(*Prototypes, callee.getName()) !=
+            nullptr) {
+      return shapeForKnownExternal(callee, Units, Abi, *Prototypes);
+    }
+    auto it = InferredExternalShapes.find(callee.getName());
+    if (it == InferredExternalShapes.end()) {
+      return shape;
+    }
+    const NativeExternalCallShape &meta = it->second;
+    shape.VarArg = meta.VarArg;
+    shape.MaxArgs = meta.MaxArgs;
+    for (const NativeRegisterCallInputSlot &input : meta.Inputs) {
+      std::optional<NativeSignatureSlot> slot =
+          makeSignatureSlotForCallInput(input, Units, Module.getContext());
+      if (!slot) {
+        return SignatureShape{};
+      }
+      shape.Params.push_back(*slot);
+    }
+    return shape;
+  }
+
+  bool shapeConsumesGlobal(const SignatureShape &shape,
+                           llvm::GlobalVariable *global) const {
+    for (const NativeSignatureSlot &slot : shape.Params) {
+      if (slot.Unit != nullptr && slot.Unit->Global == global) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool indirectInputsConsumeGlobal(
+      const std::vector<NativeRegisterCallInputSlot> &inputs,
+      llvm::GlobalVariable *global) const {
+    std::string name = unitNameForGlobal(global);
+    for (const NativeRegisterCallInputSlot &input : inputs) {
+      if (input.Kind == NativeRegisterCallInputSlotKind::Register &&
+          input.UnitName == name) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void initializeObservations() {
     for (llvm::Function &function : Module) {
       if (function.isDeclaration()) {
@@ -1507,43 +1561,118 @@ private:
                 }
               }
             }
-            // 内部 vararg 调用点：固定形参通道由 EntryDemanded 反向驱动；
-            // 但传给 `...` 尾巴的 call_in 不属于 callee 的入口固定形参，
-            // 必须作为初始观察值保留，否则 caller 为变参准备的计算链会被
-            // 误判为死值。判据用原始结构效应 RawMayUseEntryMask（未发生
-            // 位级裁剪）：range 的位不完全被覆盖就是尾巴。
-            bool internalVarArgTail = false;
-            if (calleeHasFacts && isNativeVarArgFunction(*callee)) {
-              unsigned width = 0;
-              auto unitIt = Units.find(boundary->Global);
-              if (unitIt != Units.end()) {
-                auto widthIt = Widths.find(unitIt->second.Global);
+            if (calleeHasFacts) {
+              // 内部 vararg 调用点：固定形参通道由 EntryDemanded 反向驱动；
+              // 但传给 `...` 尾巴的 call_in 不属于 callee 的入口固定形参，
+              // 必须作为初始观察值保留，否则 caller 为变参准备的计算链会被
+              // 误判为死值。判据用原始结构效应 RawMayUseEntryMask（未发生
+              // 位级裁剪）：range 的位不完全被覆盖就是尾巴。
+              bool internalVarArgTail = false;
+              if (isNativeVarArgFunction(*callee)) {
+                unsigned width = 0;
+                auto unitIt = Units.find(boundary->Global);
+                if (unitIt != Units.end()) {
+                  auto widthIt = Widths.find(unitIt->second.Global);
+                  if (widthIt != Widths.end()) {
+                    width = widthIt->second;
+                  }
+                }
+                llvm::APInt covered;
+                auto fnIt = Facts.find(callee);
+                if (fnIt != Facts.end()) {
+                  auto regIt =
+                      fnIt->second.Registers.find(unitNameForGlobal(
+                          boundary->Global));
+                  if (regIt != fnIt->second.Registers.end()) {
+                    const llvm::APInt &raw =
+                        regIt->second.RawMayUseEntryMask.getBitWidth() != 0
+                            ? regIt->second.RawMayUseEntryMask
+                            : regIt->second.MayUseEntryMask;
+                    covered = normalize(raw, width);
+                  }
+                }
+                llvm::APInt range =
+                    rangeMask(width, boundary->BitOffset, boundary->BitWidth);
+                internalVarArgTail =
+                    range.isZero() || (covered & range) != range;
+              }
+              // 固定槽不在这里观察：它的入口被观察位由 EntryDemanded 反向
+              // 驱动（见 addEntryDemanded）。
+              if (!internalVarArgTail) {
+                continue;
+              }
+              bool isFloat = false;
+              if (!varArgTailIndex(boundary->Global, isFloat, {})) {
+                continue;
+              }
+              // 与 Phase 3 appendVarArgTails 对齐：非本地定义值只有调用者
+              // 自己就是 vararg 或该寄存器是调用者固定形参时才转下去。此时
+              // caller 的 EntryDemanded 还没算出来，先延迟；等 bit 0 真正
+              // 进入形参掩码时再由 addEntryDemanded 唤醒。
+              if (!isNativeLocalDefinitionValue(boundary->Value,
+                                               boundary->Global) &&
+                  !isNativeVarArgFunction(function)) {
+                unsigned width = valueBitWidth(boundary->Value);
+                auto widthIt = Widths.find(boundary->Global);
                 if (widthIt != Widths.end()) {
                   width = widthIt->second;
                 }
-              }
-              llvm::APInt covered;
-              auto fnIt = Facts.find(callee);
-              if (fnIt != Facts.end()) {
-                auto regIt =
-                    fnIt->second.Registers.find(unitNameForGlobal(
-                        boundary->Global));
-                if (regIt != fnIt->second.Registers.end()) {
-                  const llvm::APInt &raw =
-                      regIt->second.RawMayUseEntryMask.getBitWidth() != 0
-                          ? regIt->second.RawMayUseEntryMask
-                          : regIt->second.MayUseEntryMask;
-                  covered = normalize(raw, width);
+                llvm::APInt demanded(width, 0);
+                auto fnIt = EntryDemanded.find(&function);
+                if (fnIt != EntryDemanded.end()) {
+                  auto regIt = fnIt->second.find(boundary->Global);
+                  if (regIt != fnIt->second.end()) {
+                    demanded = regIt->second;
+                  }
+                }
+                bool covered = Options.Sound
+                                   ? !demanded.isZero()
+                                   : !(demanded & 1).isZero();
+                if (!covered) {
+                  DeferredInternalVarArgCallIns[&function][boundary->Global]
+                      .push_back(boundary->Value);
+                  continue;
                 }
               }
-              llvm::APInt range =
-                  rangeMask(width, boundary->BitOffset, boundary->BitWidth);
-              internalVarArgTail =
-                  range.isZero() || (covered & range) != range;
-            }
-            // 外部/未知 callee 会读这些 ABI 输入槽；内部 callee 的入口被观察位由
-            // EntryDemanded 反向驱动（见 addEntryDemanded）。
-            if (!calleeHasFacts || internalVarArgTail) {
+              enqueue(boundary->Value, fullMaskFor(boundary->Value));
+            } else if (callee == nullptr) {
+              // 间接调用：Phase 1 已经按逐点证据推好了输入槽集合。有该
+              // 调用点的 metadata 时只观察其中列出的槽；没有 metadata 的
+              // 手写 IR 保持保守行为。
+              if (owner != nullptr) {
+                auto inputsIt = IndirectCallInputs.find(owner);
+                if (inputsIt != IndirectCallInputs.end() &&
+                    !indirectInputsConsumeGlobal(inputsIt->second,
+                                                 boundary->Global)) {
+                  continue;
+                }
+              }
+              enqueue(boundary->Value, fullMaskFor(boundary->Value));
+            } else if (callee->isDeclaration()) {
+              SignatureShape shape = externalShapeForCall(*callee);
+              if (shape.Params.empty() && !shape.VarArg) {
+                // 缺失 metadata（例如裸手写单测）：保留原有保守观察。
+                enqueue(boundary->Value, fullMaskFor(boundary->Value));
+                continue;
+              }
+              if (shapeConsumesGlobal(shape, boundary->Global)) {
+                enqueue(boundary->Value, fullMaskFor(boundary->Value));
+                continue;
+              }
+              if (!shape.VarArg) {
+                continue;
+              }
+              // 外部 vararg 尾巴：与 appendVarArgTails 完全一致，只接受
+              // 本调用点真正写过的值；未触碰的 entry 不是实参证据。
+              bool isFloat = false;
+              if (!varArgTailIndex(boundary->Global, isFloat, {}) ||
+                  !isNativeLocalDefinitionValue(boundary->Value,
+                                               boundary->Global)) {
+                continue;
+              }
+              enqueue(boundary->Value, fullMaskFor(boundary->Value));
+            } else {
+              // 内部 callee 但缺结构效应事实：保持原有保守观察。
               enqueue(boundary->Value, fullMaskFor(boundary->Value));
             }
           }
@@ -3563,6 +3692,19 @@ private:
     if (!Options.Sound && !hasLowBit) {
       return;
     }
+    // 内部 vararg 尾巴里不是本地定义值的透传槽，初始化时因为 caller 还没有
+    // 该寄存器的固定入口形参而被延迟观察。现在 bit 0 已进入形参掩码（Phase 3
+    // 会真的把这个槽作为固定形参消费），这些 call_in 必须重新进入观察集合。
+    auto deferredFnIt = DeferredInternalVarArgCallIns.find(function);
+    if (deferredFnIt != DeferredInternalVarArgCallIns.end()) {
+      auto deferredIt = deferredFnIt->second.find(global);
+      if (deferredIt != deferredFnIt->second.end()) {
+        for (llvm::Value *value : deferredIt->second) {
+          enqueue(value, fullMaskFor(value));
+        }
+        deferredFnIt->second.erase(deferredIt);
+      }
+    }
     llvm::APInt propagate = delta;
     // bit 0 是后来才被真正需要时，之前被门控掉的中段位必须一次性补传：
     // 用当前完整的 EntryDemanded（= 有效形参掩码）重新传播，而不是只传
@@ -4047,6 +4189,16 @@ private:
   llvm::GlobalVariable *StackPointer = nullptr;
   NativeExternalPrototypeMap OwnedPrototypes;
   const NativeExternalPrototypeMap *Prototypes = nullptr;
+  // Phase 1 交接的外部声明输入形状 / 间接调用逐点输入槽。
+  NativeExternalCallShapeMap InferredExternalShapes;
+  std::map<const llvm::CallBase *,
+           std::vector<NativeRegisterCallInputSlot>>
+      IndirectCallInputs;
+  // 内部 vararg 尾巴里暂时不能确认是否为固定形参的 call_in：等该函数该寄存器
+  // 的 EntryDemanded 真正包含 bit 0（非 sound 模式的形参起点）再唤醒。
+  std::map<llvm::Function *,
+           std::map<llvm::GlobalVariable *, std::vector<llvm::Value *>>>
+      DeferredInternalVarArgCallIns;
   std::map<llvm::Function *,
            std::unique_ptr<NativeStackAddressAnalysis>>
       StackAnalyses;

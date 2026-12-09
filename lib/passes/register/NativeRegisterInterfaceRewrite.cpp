@@ -480,152 +480,181 @@ uint64_t eraseDeadNativeFrameSaves(
       bool hasUnknownLoad = false;
       // 帧经非 ptrtoint 通道逃逸且偏移未知（直接传指针、存进别的内存等）。
       bool hasUnknownEscape = false;
-      std::vector<llvm::Value *> worklist(frame->users().begin(),
-                                          frame->users().end());
+      // 从 frame 出发按“当前值”遍历：每条 StoreInst 才能明确区分当前值
+      // 是作为 pointerOperand（本帧槽写入）还是作为 valueOperand（帧派生
+      // 地址/整数被存进内存，即真正的逃逸）。
+      std::vector<llvm::Value *> worklist{frame};
       std::set<llvm::Value *> seen;
       while (!worklist.empty()) {
-        llvm::Value *user = worklist.back();
+        llvm::Value *value = worklist.back();
         worklist.pop_back();
-        if (!seen.insert(user).second) {
+        if (!seen.insert(value).second) {
           continue;
         }
-        // 地址比较不读写槽内容。死比较（如 add rsp 后的标志比较）以前会把
-        // 整帧误判成逃逸，放过全部死保存。
-        if (llvm::isa<llvm::ICmpInst>(user)) {
-          continue;
-        }
-        if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(user)) {
-          worklist.insert(worklist.end(), cast->users().begin(),
-                          cast->users().end());
-          continue;
-        }
-        if (auto *toInt = llvm::dyn_cast<llvm::PtrToIntInst>(user)) {
-          int64_t offset = 0;
-          if (!constantAllocaOffset(toInt->getPointerOperand(), frame, offset)) {
+        for (llvm::User *user : value->users()) {
+          // 地址比较不读写槽内容。死比较（如 add rsp 后的标志比较）以前会把
+          // 整帧误判成逃逸，放过全部死保存。
+          if (llvm::isa<llvm::ICmpInst>(user)) {
+            continue;
+          }
+          if (auto *cast = llvm::dyn_cast<llvm::BitCastInst>(user)) {
+            worklist.push_back(cast);
+            continue;
+          }
+          if (auto *toInt = llvm::dyn_cast<llvm::PtrToIntInst>(user)) {
+            int64_t offset = 0;
+            if (!constantAllocaOffset(toInt->getPointerOperand(), frame,
+                                      offset)) {
+              escaped = true;
+              hasUnknownEscape = true;
+              continue;
+            }
+            escapedPtrOffsets.push_back(offset);
+            worklist.push_back(toInt);
+            continue;
+          }
+          if (auto *toPtr = llvm::dyn_cast<llvm::IntToPtrInst>(user)) {
+            int64_t offset = 0;
+            if (!constantAllocaOffset(toPtr, frame, offset)) {
+              escaped = true;
+              hasUnknownEscape = true;
+              continue;
+            }
+            worklist.push_back(toPtr);
+            continue;
+          }
+          if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(user)) {
+            int64_t offset = 0;
+            if (!integerFrameOffset(zext, frame, offset)) {
+              escaped = true;
+              hasUnknownEscape = true;
+              continue;
+            }
+            worklist.push_back(zext);
+            continue;
+          }
+          if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(user)) {
+            int64_t offset = 0;
+            if (!integerFrameOffset(trunc, frame, offset)) {
+              escaped = true;
+              hasUnknownEscape = true;
+              continue;
+            }
+            worklist.push_back(trunc);
+            continue;
+          }
+          if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
+            bool constantDerived = false;
+            if (bin->getOperand(0) == value) {
+              constantDerived =
+                  llvm::isa<llvm::ConstantInt>(bin->getOperand(1));
+            } else if (bin->getOperand(1) == value) {
+              constantDerived =
+                  llvm::isa<llvm::ConstantInt>(bin->getOperand(0));
+            }
+            if (!constantDerived ||
+                (bin->getOpcode() != llvm::Instruction::Add &&
+                 bin->getOpcode() != llvm::Instruction::Sub &&
+                 bin->getOpcode() != llvm::Instruction::Or)) {
+              escaped = true;
+              hasUnknownEscape = true;
+              continue;
+            }
+            worklist.push_back(bin);
+            continue;
+          }
+          if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+            if (gep->getPointerOperand() != value) {
+              escaped = true;
+              hasUnknownEscape = true;
+              continue;
+            }
+            int64_t offset = 0;
+            if (!constantAllocaOffset(gep, frame, offset)) {
+              escaped = true;
+              hasUnknownEscape = true;
+              continue;
+            }
+            worklist.push_back(gep);
+            continue;
+          }
+          if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+            // 死 load 不算"槽被读过"：接口重建把 callee-saved 的恢复值丢掉后，
+            // 恢复 load 还在但已经没人用；它会把保存 store 连带入口读一起吊住
+            // （fortune 的 RBX/RBP/R12-R15 入口读就是这么来的）。
+            if (load->use_empty()) {
+              continue;
+            }
+            int64_t offset = 0;
+            if (!constantAllocaOffset(load->getPointerOperand(), frame,
+                                      offset)) {
+              escaped = true;
+              hasUnknownLoad = true;
+              continue;
+            }
+            loadRanges.emplace_back(
+                offset, module.getDataLayout().getTypeStoreSize(
+                            load->getType()).getFixedValue());
+            continue;
+          }
+          if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+            int64_t offset = 0;
+            if (store->getValueOperand() == value) {
+              // 帧派生指针/整数作为值写进内存：地址已经逃逸，之后可能经
+              // 该槽加载回来间接访问帧内任意槽。能折回常量偏移时记录该
+              // 槽，避免把它当普通保存删掉；同时按未知 load 处理整帧。
+              if (constantAllocaOffset(value, frame, offset) ||
+                  integerFrameOffset(value, frame, offset)) {
+                escapedPtrOffsets.push_back(offset);
+              }
+              escaped = true;
+              hasUnknownLoad = true;
+              continue;
+            }
+            if (store->getPointerOperand() == value) {
+              if (!constantAllocaOffset(store->getPointerOperand(), frame,
+                                        offset)) {
+                escaped = true;
+                hasUnknownEscape = true;
+                continue;
+              }
+              stores.push_back(
+                  {store, {offset, module.getDataLayout()
+                                       .getTypeStoreSize(store->getValueOperand()
+                                                             ->getType())
+                                       .getFixedValue()}});
+              continue;
+            }
             escaped = true;
             hasUnknownEscape = true;
             continue;
           }
-          escapedPtrOffsets.push_back(offset);
-          worklist.insert(worklist.end(), toInt->users().begin(),
-                          toInt->users().end());
-          continue;
-        }
-        if (auto *toPtr = llvm::dyn_cast<llvm::IntToPtrInst>(user)) {
-          int64_t offset = 0;
-          if (!constantAllocaOffset(toPtr, frame, offset)) {
+          if (auto *call = llvm::dyn_cast<llvm::CallInst>(user)) {
+            if (call->getCalledFunction() != nullptr &&
+                call->getCalledFunction()->getName() ==
+                    "notdec.register.native_frame.keep") {
+              continue;
+            }
+            // 调用把帧地址带出本函数：逐个记录能折回常量偏移的实参，供
+            // "该槽是否被直接取址"的保守判断；一个都折不出来就整帧放弃清理。
+            bool sawFrameOperand = false;
+            for (llvm::Value *operand : call->operands()) {
+              int64_t offset = 0;
+              if (constantAllocaOffset(operand, frame, offset) ||
+                  integerFrameOffset(operand, frame, offset)) {
+                escapedPtrOffsets.push_back(offset);
+                sawFrameOperand = true;
+              }
+            }
             escaped = true;
-            hasUnknownEscape = true;
-            continue;
-          }
-          worklist.insert(worklist.end(), toPtr->users().begin(),
-                          toPtr->users().end());
-          continue;
-        }
-        if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(user)) {
-          int64_t offset = 0;
-          if (!integerFrameOffset(zext, frame, offset)) {
-            escaped = true;
-            hasUnknownEscape = true;
-            continue;
-          }
-          worklist.insert(worklist.end(), zext->users().begin(),
-                          zext->users().end());
-          continue;
-        }
-        if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(user)) {
-          int64_t offset = 0;
-          if (!integerFrameOffset(trunc, frame, offset)) {
-            escaped = true;
-            hasUnknownEscape = true;
-            continue;
-          }
-          worklist.insert(worklist.end(), trunc->users().begin(),
-                          trunc->users().end());
-          continue;
-        }
-        if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
-          if ((bin->getOpcode() == llvm::Instruction::Add ||
-               bin->getOpcode() == llvm::Instruction::Sub ||
-               bin->getOpcode() == llvm::Instruction::Or) &&
-              llvm::isa<llvm::ConstantInt>(bin->getOperand(1))) {
-            worklist.insert(worklist.end(), bin->users().begin(),
-                            bin->users().end());
+            if (!sawFrameOperand) {
+              hasUnknownEscape = true;
+            }
             continue;
           }
           escaped = true;
           hasUnknownEscape = true;
-          continue;
         }
-        if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
-          int64_t offset = 0;
-          if (!constantAllocaOffset(gep, frame, offset)) {
-            escaped = true;
-            hasUnknownEscape = true;
-            continue;
-          }
-          worklist.insert(worklist.end(), gep->users().begin(),
-                          gep->users().end());
-          continue;
-        }
-        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
-          // 死 load 不算"槽被读过"：接口重建把 callee-saved 的恢复值丢掉后，
-          // 恢复 load 还在但已经没人用；它会把保存 store 连带入口读一起吊住
-          // （fortune 的 RBX/RBP/R12-R15 入口读就是这么来的）。
-          if (load->use_empty()) {
-            continue;
-          }
-          int64_t offset = 0;
-          if (!constantAllocaOffset(load->getPointerOperand(), frame, offset)) {
-            escaped = true;
-            hasUnknownLoad = true;
-            continue;
-          }
-          loadRanges.emplace_back(
-              offset, module.getDataLayout().getTypeStoreSize(
-                          load->getType()).getFixedValue());
-          continue;
-        }
-        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
-          int64_t offset = 0;
-          if (!constantAllocaOffset(store->getPointerOperand(), frame,
-                                    offset)) {
-            escaped = true;
-            hasUnknownEscape = true;
-            continue;
-          }
-          stores.push_back(
-              {store, {offset, module.getDataLayout()
-                                   .getTypeStoreSize(store->getValueOperand()
-                                                         ->getType())
-                                   .getFixedValue()}});
-          continue;
-        }
-        if (auto *call = llvm::dyn_cast<llvm::CallInst>(user)) {
-          if (call->getCalledFunction() != nullptr &&
-              call->getCalledFunction()->getName() ==
-                  "notdec.register.native_frame.keep") {
-            continue;
-          }
-          // 调用把帧地址带出本函数：逐个记录能折回常量偏移的实参，供
-          // "该槽是否被直接取址"的保守判断；一个都折不出来就整帧放弃清理。
-          bool sawFrameOperand = false;
-          for (llvm::Value *operand : call->operands()) {
-            int64_t offset = 0;
-            if (constantAllocaOffset(operand, frame, offset) ||
-                integerFrameOffset(operand, frame, offset)) {
-              escapedPtrOffsets.push_back(offset);
-              sawFrameOperand = true;
-            }
-          }
-          escaped = true;
-          if (!sawFrameOperand) {
-            hasUnknownEscape = true;
-          }
-          continue;
-        }
-        escaped = true;
-        hasUnknownEscape = true;
       }
       // 逃逸帧的未知 load/escape 只阻止"普通 store"清理；已证保留的
       // callee-saved 保存链仍可按下述逐条判据删除（没有 preserved 集合时
@@ -1059,78 +1088,8 @@ private:
     return nullptr;
   }
 
-  // 调用点证据分类：值是不是"本函数内定义"的（旧 summary 的 LocalDefinition）。
-  // 只有"原寄存器未改动的透传"才不是本地定义：Entry 边界、形参、CallOut
-  // 残留，以及只经 trunc/zext/bitcast 等位型转换/常量掩码传递的它们。
-  // load/GEP/算术/调用返回值都是本函数内新算出来的实参值。
-  bool valueIsLocalDefinition(llvm::Value *value,
-                              std::set<llvm::Value *> &seen) const {
-    if (value == nullptr || !seen.insert(value).second) {
-      return true;
-    }
-    if (llvm::isa<llvm::Constant>(value) || llvm::isa<llvm::GlobalValue>(value)) {
-      return true;
-    }
-    if (llvm::isa<llvm::Argument>(value)) {
-      return false;
-    }
-    if (auto *call = llvm::dyn_cast<llvm::CallBase>(value)) {
-      if (parseNativeRegisterBoundary(*call).has_value()) {
-        return false;
-      }
-      return true;
-    }
-    if (auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
-      return valueIsLocalDefinition(cast->getOperand(0), seen);
-    }
-    if (auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value)) {
-      return valueIsLocalDefinition(freeze->getOperand(0), seen);
-    }
-    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
-      for (llvm::Value *incoming : phi->incoming_values()) {
-        if (!valueIsLocalDefinition(incoming, seen)) {
-          return false;
-        }
-      }
-      return true;
-    }
-    if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
-      return valueIsLocalDefinition(select->getTrueValue(), seen) &&
-             valueIsLocalDefinition(select->getFalseValue(), seen);
-    }
-    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
-      // 只有位型变换（掩码/位或/异或/移位）才保留“来自入口”这个事实：
-      // `and %entry, 0xff` 仍然是入口值的位段。普通算术（add/sub/mul 等）
-      // 会在本函数内产生新值，即使另一个操作数是常量，也是本地定义的实参。
-      bool constantOperand = llvm::isa<llvm::Constant>(binary->getOperand(0)) ||
-                             llvm::isa<llvm::Constant>(binary->getOperand(1));
-      switch (binary->getOpcode()) {
-      case llvm::Instruction::And:
-      case llvm::Instruction::Or:
-      case llvm::Instruction::Xor:
-      case llvm::Instruction::Shl:
-      case llvm::Instruction::LShr:
-      case llvm::Instruction::AShr:
-        if (constantOperand) {
-          llvm::Value *other = llvm::isa<llvm::Constant>(binary->getOperand(0))
-                                   ? binary->getOperand(1)
-                                   : binary->getOperand(0);
-          return valueIsLocalDefinition(other, seen);
-        }
-        return true;
-      default:
-        return true;
-      }
-    }
-    // load / GEP / 其它指令：本函数内定义的实参值。
-    return true;
-  }
-
-  bool valueIsLocalDefinition(llvm::Value *value) const {
-    std::set<llvm::Value *> seen;
-    return valueIsLocalDefinition(value, seen);
-  }
-
+  // 调用点证据分类：值是不是"本函数内定义"的（见
+  // isNativeLocalDefinitionValue，Phase 2/3 共用同一判据）。
   const NativeRegisterDemandCallsiteFacts *
   demandFactsForCall(const llvm::CallBase *call) const {
     if (call == nullptr) {
@@ -1186,7 +1145,8 @@ private:
            callInsBefore(const_cast<llvm::CallBase *>(call))) {
         std::optional<NativeRegisterBoundaryInfo> info =
             parseNativeRegisterBoundary(*node);
-        if (!info || !valueIsLocalDefinition(info->Value)) {
+        if (!info || !isNativeLocalDefinitionValue(info->Value,
+                                                  info->Global)) {
           continue;
         }
         seen.insert(info->Global);
@@ -2636,12 +2596,81 @@ private:
     return bitsToSlot(builder, assembled, slot);
   }
 
+  // buildEntryValue 只给 EntryObserved 里未被 shape 形参覆盖的位落 gap
+  // registerRead；EntryObserved 为零时整条入口边界填 0，不会碰 @REG。
+  // 这里用与 buildEntryValue 相同的 FactIndex/FactIndexByName 回退查事实。
+  bool entryBoundaryNeedsRegisterRead(llvm::Function &function,
+                                      llvm::GlobalVariable *global) {
+    auto shapeIt = ActiveShapes.find(&function);
+    if (shapeIt == ActiveShapes.end() || shapeIt->second == nullptr) {
+      return true;
+    }
+    const SignatureShape &shape = *shapeIt->second;
+    unsigned fullWidth = 0;
+    auto widthIt = Widths.find(global);
+    if (widthIt != Widths.end()) {
+      fullWidth = widthIt->second;
+    }
+    if (fullWidth == 0) {
+      return true;
+    }
+    const std::map<std::string, const NativeRegisterDemandRegisterFacts *>
+        *facts = nullptr;
+    auto fnIt = FactIndex.find(&function);
+    if (fnIt != FactIndex.end()) {
+      facts = &fnIt->second;
+    } else {
+      auto byNameIt = FactIndexByName.find(function.getName().str());
+      if (byNameIt != FactIndexByName.end()) {
+        facts = &byNameIt->second;
+      }
+    }
+    if (facts == nullptr) {
+      return true;
+    }
+    auto regIt = facts->find(unitName(global));
+    if (regIt == facts->end() || regIt->second == nullptr ||
+        regIt->second->EntryObserved.getBitWidth() != fullWidth) {
+      return true;
+    }
+    llvm::APInt covered(fullWidth, 0);
+    for (const NativeSignatureSlot &slot : shape.Params) {
+      if (slot.Unit == nullptr || slot.Unit->Global != global ||
+          slot.SizeBits == 0 || slot.OffsetBits >= fullWidth) {
+        continue;
+      }
+      unsigned width =
+          std::min<uint64_t>(slot.SizeBits, fullWidth - slot.OffsetBits);
+      covered |= llvm::APInt::getLowBitsSet(fullWidth, width)
+                     .shl(slot.OffsetBits);
+    }
+    return !(regIt->second->EntryObserved & ~covered).isZero();
+  }
+
   bool functionReferencesGlobal(llvm::Function &function,
                                 llvm::GlobalVariable *global) {
     if (global == nullptr) {
       return false;
     }
     for (llvm::Instruction &inst : llvm::instructions(function)) {
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        std::optional<NativeRegisterBoundaryInfo> info =
+            parseNativeRegisterBoundary(*call);
+        if (info) {
+          // call_in / call_out / exit 只是边界另一侧的交接证据，不代表
+          // callee 在入口读调用者传来的 @REG；body rewrite 前它们可能尚未
+          // 擦除，不能算成真实引用。Entry 只有在 buildEntryValue 真会为
+          // 该寄存器落 registerRead 时才算。
+          if (info->Kind != NativeRegisterBoundaryKind::Entry ||
+              info->Global != global) {
+            continue;
+          }
+          if (entryBoundaryNeedsRegisterRead(function, global)) {
+            return true;
+          }
+          continue;
+        }
+      }
       for (llvm::Value *operand : inst.operand_values()) {
         if (operand->stripPointerCasts() == global) {
           return true;
@@ -2796,13 +2825,15 @@ private:
       // 外部变参尾巴只能来自本调用点真正写过的值。未触碰的 entry(@REG)
       // （FUN_4750: open(path, 0) 透传的 RDX）不是实参证据，绝不能当成
       // 第 3 个变参；内部 vararg 的透传参数仍要保留（wrapper 语义）。
-      if (externalCallee && !valueIsLocalDefinition(info->Value)) {
+      if (externalCallee &&
+          !isNativeLocalDefinitionValue(info->Value, info->Global)) {
         continue;
       }
       // 内部变参也一样：未触碰的入口值只有在调用者自己就是变参函数（要把
       // 自己的 ... 尾巴转下去）或该寄存器本来就是调用者形参时才透传。
       // 否则会给仅有 1 个形参的非变参调用者凭空补出 RSI/RDX 入口读。
-      if (!externalCallee && !valueIsLocalDefinition(info->Value) &&
+      if (!externalCallee &&
+          !isNativeLocalDefinitionValue(info->Value, info->Global) &&
           !callerVarArg &&
           (callerShape == nullptr ||
            !registerConsumedByFixedSlot(info->Global, *callerShape))) {

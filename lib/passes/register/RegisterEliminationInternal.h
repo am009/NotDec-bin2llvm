@@ -696,6 +696,19 @@ std::optional<unsigned> constantLowByteBeforeCall(
     const std::map<llvm::GlobalVariable *, RegisterUnit> &units,
     llvm::StringRef registerName);
 
+// 调用点证据分类：值是不是"本函数内定义"的（旧 summary 的 LocalDefinition）。
+// 只有"原寄存器未改动的透传"才不是本地定义：Entry 边界、形参、CallOut
+// 残留，以及只经 trunc/zext/bitcast 等位型转换/常量掩码传递的它们。
+// load/GEP/算术/调用返回值都是本函数内新算出来的实参值。
+// Phase 2（初始观察值）与 Phase 3（变参尾巴过滤）必须使用同一判据。
+//
+// slotGlobal 是这些值要喂进的 call_in 寄存器。跨寄存器搬运前一次调用返回值
+// （CallOut(@RAX) 搬进 call_in(@R9)）是调用者显式做的本地定义，不是未改动的
+// stale clobber；只有同寄存器 CallOut 残留才继续算透传。不传 slotGlobal 时
+// 保持保守旧语义（所有 boundary 都不是本地定义）。
+bool isNativeLocalDefinitionValue(llvm::Value *value,
+                                  llvm::GlobalVariable *slotGlobal = nullptr);
+
 NativeRegisterEliminationWarning externalInferenceWarning(llvm::StringRef callee,
                                                          llvm::StringRef detail,
                                                          llvm::StringRef reason,
