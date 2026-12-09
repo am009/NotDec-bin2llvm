@@ -400,7 +400,23 @@ floatSlotForLiveMask(llvm::LLVMContext &context,
   if (!liveMaskFitsSlot(liveMask, abiSlot, registerBits)) {
     return std::nullopt;
   }
-  llvm::Type *type = floatTypeForSlot(context, abiSlot);
+  // 与 naturalAbiEnvelope 对应：浮点 ABI 槽的最大宽度（如 SysV XMM0_Qa 的
+  // 64 位）只是通道容量，不是参数类型。必须按 liveMask 相对槽起点的最高
+  // 活跃位收口，否则仅观察低 32 位的 float 会被扩成 double，调用点缺少
+  // [32:64) 的 call_in 时只能补 ZMM0.arg.gap_read。只对 <=64 位的 IEEE
+  // 标量槽生效；ST0 的 80 位 x86_fp80 与观察到 bit 63 的 double 保持原宽。
+  unsigned slotBits = abiSlot.SizeBits;
+  if (slotBits <= 64 && !isX87StackRegisterName(abiSlot.UnitName)) {
+    llvm::APInt trimmed = liveMask.zextOrTrunc(registerBits);
+    llvm::APInt relative = abiSlot.OffsetBits == 0
+                               ? trimmed
+                               : trimmed.lshr(abiSlot.OffsetBits);
+    unsigned activeBits = relative.getActiveBits();
+    if (activeBits != 0 && activeBits < slotBits) {
+      slotBits = activeBits;
+    }
+  }
+  llvm::Type *type = floatTypeForSizeBits(context, slotBits);
   if (type == nullptr) {
     return std::nullopt;
   }

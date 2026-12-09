@@ -4526,6 +4526,334 @@ bool testTwoLevelVcallThroughScratchRegisterStoreLoad() {
                    "module failed verifier after scratch-register vcall");
 }
 
+// SysV x86-64 的 XMM0_Qa 浮点 ABI 槽：输入/输出都指向 512 位的 @ZMM0。
+// storageUnitName 会把 XMM0_Qa 映射到提升后最大重叠的 @ZMM0。
+void attachXmm0FloatTestAbi(llvm::Module &module) {
+  notdec::bin2llvm::NativeAbiSpec abi;
+  abi.PrototypeName = "__zmm0_float_test";
+  abi.StackPointerRegister = "RSP";
+  abi.StackPointerSpace = "register";
+
+  notdec::bin2llvm::NativeAbiParamEntry input;
+  input.MinSize = 4;
+  input.MaxSize = 8;
+  input.MetaType = "float";
+  input.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  input.Storage.Name = "XMM0_Qa";
+  input.Storage.Space = "register";
+  abi.Inputs.push_back(input);
+
+  notdec::bin2llvm::NativeAbiParamEntry output = input;
+  abi.Outputs.push_back(output);
+
+  notdec::bin2llvm::NativeAbiEffect killed;
+  killed.Kind = notdec::bin2llvm::NativeAbiEffectKind::KilledByCall;
+  killed.Storage.Kind = notdec::bin2llvm::NativeAbiStorageKind::Register;
+  killed.Storage.Name = "XMM0";
+  killed.Storage.Space = "register";
+  abi.Effects.push_back(killed);
+
+  notdec::bin2llvm::attachNativeAbiMetadata(module, abi);
+}
+
+bool hasRegisterReadInstruction(const llvm::Function &function,
+                                llvm::GlobalVariable *global) {
+  if (global == nullptr) {
+    return false;
+  }
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (load->getPointerOperand()->stripPointerCasts() == global) {
+        return true;
+      }
+    }
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo> partial =
+              notdec::bin2llvm::parseNativeRegisterPartialRead(*call)) {
+        if (partial->Global == global) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// XMM0_Qa 的 ABI 槽宽是 64 位（maxsize=8），但 callee 只观察 ZMM0[0:32)，
+// 形参必须是 float；否则调用点要为 [32:64) 补 ZMM0.arg.gap_read。
+bool testFloat32ZmmParamStaysFloatWithoutGapRead() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-zmm0-float32-param", context);
+  attachXmm0FloatTestAbi(module);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *floatType = llvm::Type::getFloatTy(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  llvm::GlobalVariable *zmm =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "zmm0_float32_param_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *partialRead32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, zmm->getType(), i32, 512, 32);
+  llvm::Function *partialWrite32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, zmm->getType(), i32, 512, 32);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "zmm0_float32_param_callee",
+      module);
+  llvm::IRBuilder<> calleeBuilder(
+      llvm::BasicBlock::Create(context, "entry", callee));
+  llvm::Value *lowBits = calleeBuilder.CreateCall(
+      partialRead32,
+      {zmm, llvm::ConstantInt::get(i64, 0)}, "zmm0.low32");
+  llvm::Value *lowFloat =
+      calleeBuilder.CreateBitCast(lowBits, floatType, "zmm0.float");
+  llvm::Value *sum = calleeBuilder.CreateFAdd(
+      lowFloat, llvm::ConstantFP::get(floatType, 1.0), "zmm0.sum");
+  calleeBuilder.CreateStore(
+      calleeBuilder.CreateBitCast(sum, i32, "zmm0.sum.bits"), sink);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "zmm0_float32_param_caller",
+      module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  // 模拟 movss：写低 32 位，并把 XMM0[32:128) 清零。
+  callerBuilder.CreateCall(
+      partialWrite32,
+      {zmm, llvm::ConstantInt::get(i32, 0x3f800000),
+       llvm::ConstantInt::get(i64, 0)});
+  for (uint64_t offset : {32u, 64u, 96u}) {
+    callerBuilder.CreateCall(
+        partialWrite32,
+        {zmm, llvm::ConstantInt::get(i32, 0),
+         llvm::ConstantInt::get(i64, offset)});
+  }
+  callerBuilder.CreateCall(callee);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  callee = module.getFunction("zmm0_float32_param_callee");
+  caller = module.getFunction("zmm0_float32_param_caller");
+  zmm = module.getGlobalVariable("ZMM0");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "ZMM0 float32 param callee/caller is missing");
+  if (callee == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(callee->arg_size() == 1,
+               "float32 ZMM0 entry did not become exactly one parameter");
+  if (callee->arg_size() == 1) {
+    ok &= expect(callee->getArg(0)->getType()->isFloatTy(),
+                 "float32 ZMM0 parameter widened to double");
+  }
+  llvm::CallBase *call = findCallTo(*caller, "zmm0_float32_param_callee");
+  ok &= expect(call != nullptr,
+               "float32 ZMM0 caller did not keep the callee call");
+  if (call != nullptr) {
+    ok &= expect(call->arg_size() == 1,
+                 "float32 ZMM0 callsite did not pass exactly one argument");
+    if (call->arg_size() == 1) {
+      ok &= expect(call->getArgOperand(0)->getType()->isFloatTy(),
+                   "float32 ZMM0 callsite passed a non-float argument");
+    }
+    ok &= expect(!call->getName().contains("ZMM0.arg.gap_read"),
+                 "float32 ZMM0 callsite emitted a named gap_read");
+  }
+  ok &= expect(!hasRegisterReadInstruction(*callee, zmm),
+               "float32 ZMM0 callee kept a register read");
+  ok &= expect(!hasRegisterReadInstruction(*caller, zmm),
+               "float32 ZMM0 caller kept a register read or gap_read");
+  return ok && verifyOk(module,
+                        "module failed verifier after float32 ZMM0 param test");
+}
+
+// 返回值方向同理：callee 只写 ZMM0[0:32)，调用者只读回低 32 位，
+// 返回通道必须是 float，而不是按 ABI 槽最大宽度扩成 double。
+bool testFloat32ZmmReturnStaysFloatWithoutGapRead() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-zmm0-float32-return", context);
+  attachXmm0FloatTestAbi(module);
+  auto *i32 = llvm::Type::getInt32Ty(context);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  llvm::GlobalVariable *zmm =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  auto *sink = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "zmm0_float32_return_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *partialRead32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, zmm->getType(), i32, 512, 32);
+  llvm::Function *partialWrite32 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, zmm->getType(), i32, 512, 32);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "zmm0_float32_return_callee",
+      module);
+  llvm::IRBuilder<> calleeBuilder(
+      llvm::BasicBlock::Create(context, "entry", callee));
+  calleeBuilder.CreateCall(
+      partialWrite32,
+      {zmm, llvm::ConstantInt::get(i32, 0x40000000),
+       llvm::ConstantInt::get(i64, 0)});
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "zmm0_float32_return_caller", module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  callerBuilder.CreateCall(callee);
+  llvm::Value *returned = callerBuilder.CreateCall(
+      partialRead32,
+      {zmm, llvm::ConstantInt::get(i64, 0)}, "zmm0.returned");
+  callerBuilder.CreateStore(returned, sink);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  callee = module.getFunction("zmm0_float32_return_callee");
+  caller = module.getFunction("zmm0_float32_return_caller");
+  zmm = module.getGlobalVariable("ZMM0");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "ZMM0 float32 return callee/caller is missing");
+  if (callee == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(callee->getReturnType()->isFloatTy(),
+               "float32 ZMM0 return widened to double");
+  llvm::CallBase *call = findCallTo(*caller, "zmm0_float32_return_callee");
+  ok &= expect(call != nullptr,
+               "float32 ZMM0 return caller did not keep the callee call");
+  if (call != nullptr) {
+    ok &= expect(call->getType()->isFloatTy(),
+                 "float32 ZMM0 callsite return is not float");
+    ok &= expect(!call->getName().contains("ZMM0.arg.gap_read"),
+                 "float32 ZMM0 return callsite emitted a named gap_read");
+  }
+  ok &= expect(!hasRegisterReadInstruction(*callee, zmm),
+               "float32 ZMM0 return callee kept a register read");
+  ok &= expect(!hasRegisterReadInstruction(*caller, zmm),
+               "float32 ZMM0 return caller kept a register read or gap_read");
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after float32 ZMM0 return test");
+}
+
+// 负例：只观察 bit 63 时相对槽起点的最高活跃位仍是 64，必须保持 double，
+// 绝不能因为“低 32 位之外”就误窄成 float。
+bool testDouble64ZmmParamStaysDouble() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-zmm0-double64-param", context);
+  attachXmm0FloatTestAbi(module);
+  auto *i64 = llvm::Type::getInt64Ty(context);
+  auto *zmmType = llvm::IntegerType::get(context, 512);
+  llvm::GlobalVariable *zmm =
+      createRegisterGlobal(module, "ZMM0", zmmType, 0, 64);
+  auto *sink = new llvm::GlobalVariable(
+      module, i64, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "zmm0_double64_param_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *partialRead64 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialRead(
+          module, zmm->getType(), i64, 512, 64);
+  llvm::Function *partialWrite64 =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, zmm->getType(), i64, 512, 64);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "zmm0_double64_param_callee",
+      module);
+  llvm::IRBuilder<> calleeBuilder(
+      llvm::BasicBlock::Create(context, "entry", callee));
+  llvm::Value *lowBits = calleeBuilder.CreateCall(
+      partialRead64,
+      {zmm, llvm::ConstantInt::get(i64, 0)}, "zmm0.low64");
+  llvm::Value *sign = calleeBuilder.CreateLShr(
+      lowBits, llvm::ConstantInt::get(i64, 63), "zmm0.sign");
+  calleeBuilder.CreateStore(sign, sink);
+  calleeBuilder.CreateRetVoid();
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "zmm0_double64_param_caller",
+      module);
+  llvm::IRBuilder<> callerBuilder(
+      llvm::BasicBlock::Create(context, "entry", caller));
+  callerBuilder.CreateCall(
+      partialWrite64,
+      {zmm, llvm::ConstantInt::get(i64, 0x8000000000000000ULL),
+       llvm::ConstantInt::get(i64, 0)});
+  callerBuilder.CreateCall(callee);
+  callerBuilder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  callee = module.getFunction("zmm0_double64_param_callee");
+  caller = module.getFunction("zmm0_double64_param_caller");
+  zmm = module.getGlobalVariable("ZMM0");
+  ok &= expect(callee != nullptr && caller != nullptr,
+               "ZMM0 double64 param callee/caller is missing");
+  if (callee == nullptr || caller == nullptr) {
+    return false;
+  }
+  ok &= expect(callee->arg_size() == 1,
+               "double64 ZMM0 entry did not become exactly one parameter");
+  if (callee->arg_size() == 1) {
+    ok &= expect(callee->getArg(0)->getType()->isDoubleTy(),
+                 "double64 ZMM0 parameter was incorrectly narrowed to float");
+  }
+  llvm::CallBase *call = findCallTo(*caller, "zmm0_double64_param_callee");
+  ok &= expect(call != nullptr,
+               "double64 ZMM0 caller did not keep the callee call");
+  if (call != nullptr) {
+    ok &= expect(call->arg_size() == 1,
+                 "double64 ZMM0 callsite did not pass exactly one argument");
+    if (call->arg_size() == 1) {
+      ok &= expect(call->getArgOperand(0)->getType()->isDoubleTy(),
+                   "double64 ZMM0 callsite did not pass a double argument");
+    }
+  }
+  ok &= expect(!hasRegisterReadInstruction(*callee, zmm),
+               "double64 ZMM0 callee kept a register read");
+  ok &= expect(!hasRegisterReadInstruction(*caller, zmm),
+               "double64 ZMM0 caller kept a register read");
+  return ok && verifyOk(module,
+                        "module failed verifier after double64 ZMM0 param test");
+}
+
 } // namespace
 
 int main() {
@@ -4539,6 +4867,9 @@ int main() {
   ok &= testAlignedReturnValueNotDroppedByAddCarry();
   ok &= testHighBitReturnMaskKeepsReturnSlot();
   ok &= testSparseDemandedMaskDoesNotWidenToI64();
+  ok &= testFloat32ZmmParamStaysFloatWithoutGapRead();
+  ok &= testFloat32ZmmReturnStaysFloatWithoutGapRead();
+  ok &= testDouble64ZmmParamStaysDouble();
   ok &= testHighBitMaskTestKeepsEntryParameter();
   ok &= testNarrowParameterConnects();
   ok &= testPartialWriteThroughBitsUsePre();
