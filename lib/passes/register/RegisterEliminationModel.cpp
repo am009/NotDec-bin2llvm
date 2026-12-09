@@ -220,6 +220,106 @@ bool isKnownNoReturnCall(
   return factIt != facts->end() && factIt->second.NoReturn;
 }
 
+namespace {
+
+llvm::StringRef conditionalNoReturnSymbolName(llvm::StringRef name) {
+  // LLVM 的 \01 前缀表示符号必须原样使用；ELF 的 @plt / @GLIBC_2.2.5 后缀和
+  // Darwin 的前导下划线都不属于函数名本身。
+  name.consume_front("\01");
+  if (size_t at = name.find('@'); at != llvm::StringRef::npos) {
+    name = name.take_front(at);
+  }
+  name.consume_front("_");
+  return name;
+}
+
+bool abiPassesFirstIntegerInRdi(const llvm::Module &module) {
+  std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(module);
+  if (!abi) {
+    return false;
+  }
+  for (const NativeAbiParamEntry &entry : abi->Inputs) {
+    if (entry.Storage.Kind != NativeAbiStorageKind::Register ||
+        entry.Storage.Name.empty() || entry.MetaType == "float") {
+      continue;
+    }
+    return entry.Storage.Name == "RDI";
+  }
+  return false;
+}
+
+// glibc/gnulib 的 error(int status, ...) / error_at_line(int status, ...)：
+// status 非零时必然 exit，status 为零才返回。只在外部声明且符号名精确匹配
+// 时成立，避免把程序自己的同名内部函数当作条件 noreturn。
+bool isConditionalNonZeroStatusNoReturnCallee(const llvm::Function &callee) {
+  if (!callee.isDeclaration()) {
+    return false;
+  }
+  llvm::StringRef name = conditionalNoReturnSymbolName(callee.getName());
+  return name == "error" || name == "error_at_line";
+}
+
+bool constantLow32IsNonZero(const llvm::ConstantInt &constant) {
+  // status 是 C int（低 32 位）；低 32 位含非零位时，未定义的高位无论取什么
+  // 值都不影响"非零"结论。
+  return constant.getValue().zextOrTrunc(32).getZExtValue() != 0;
+}
+
+// 在 call 所在基本块内反向找 status 写入。只看能证明"低 32 位一定非零"的
+// 常量写；任何普通调用（clobber 参数寄存器）、动态值、部分重叠写或扫描到
+// 块首都保守返回 false，不跨块猜测。
+bool hasProvablyNonZeroFirstIntArg(const llvm::CallInst &call) {
+  const llvm::Module *module = call.getModule();
+  if (module == nullptr || !abiPassesFirstIntegerInRdi(*module)) {
+    return false;
+  }
+  for (const llvm::Instruction *cursor = call.getPrevNode(); cursor != nullptr;
+       cursor = cursor->getPrevNode()) {
+    if (const auto *other = llvm::dyn_cast<llvm::CallBase>(cursor)) {
+      if (isAnalyzableCall(*other)) {
+        return false;
+      }
+      std::optional<NativeRegisterPartialWriteInfo> partial =
+          parseNativeRegisterPartialWrite(*other);
+      if (!partial || partial->Global == nullptr ||
+          partial->Global->getName() != "RDI") {
+        continue;
+      }
+      if (partial->BitOffset >= 32) {
+        // 只写高 32 位，不影响作为 int status 的低 32 位。
+        continue;
+      }
+      if (partial->BitOffset != 0 || partial->WriteWidth != 32) {
+        // 与 [0, 32) 重叠但不是完整写 EDI：低 32 位仍有未知部分。
+        return false;
+      }
+      const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(partial->Value);
+      if (constant == nullptr) {
+        return false;
+      }
+      return constantLow32IsNonZero(*constant);
+    }
+    const auto *store = llvm::dyn_cast<llvm::StoreInst>(cursor);
+    if (store == nullptr) {
+      continue;
+    }
+    const auto *global = llvm::dyn_cast<llvm::GlobalVariable>(
+        store->getPointerOperand()->stripPointerCasts());
+    if (global == nullptr || global->getName() != "RDI") {
+      continue;
+    }
+    const auto *constant =
+        llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+    if (constant == nullptr) {
+      return false;
+    }
+    return constantLow32IsNonZero(*constant);
+  }
+  return false;
+}
+
+} // namespace
+
 bool truncateKnownNoReturnCalls(
     llvm::Module &module, const NativeExternalPrototypeMap &prototypes,
     const std::map<llvm::Function *, FunctionSummaryFacts> *facts,
@@ -236,9 +336,16 @@ bool truncateKnownNoReturnCalls(
           continue;
         }
         llvm::Function *callee = call->getCalledFunction();
-        if (callee == nullptr ||
-            !isKnownNoReturnCall(*callee, prototypes, facts,
-                                extraNoReturn)) {
+        if (callee == nullptr) {
+          continue;
+        }
+        const bool knownNoReturn =
+            isKnownNoReturnCall(*callee, prototypes, facts, extraNoReturn);
+        const bool conditionalNoReturn =
+            !knownNoReturn &&
+            isConditionalNonZeroStatusNoReturnCallee(*callee) &&
+            hasProvablyNonZeroFirstIntArg(*call);
+        if (!knownNoReturn && !conditionalNoReturn) {
           continue;
         }
         work.push_back({call->getNextNode(), &function});

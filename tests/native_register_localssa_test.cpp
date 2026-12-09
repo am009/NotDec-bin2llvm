@@ -68,6 +68,18 @@ const llvm::CallInst *firstBoundary(llvm::Function &function,
   return nullptr;
 }
 
+const llvm::CallInst *findCallToName(llvm::Function &function,
+                                     llvm::StringRef name) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call != nullptr && call->getCalledFunction() != nullptr &&
+        call->getCalledFunction()->getName() == name) {
+      return call;
+    }
+  }
+  return nullptr;
+}
+
 bool sliceHasZextLow32(llvm::Value *root) {
   llvm::SmallVector<llvm::Value *, 16> worklist{root};
   llvm::SmallPtrSet<llvm::Value *, 16> seen;
@@ -1084,6 +1096,275 @@ bool testPureExternalThunkToNoReturnTruncatesCaller() {
                     "module failed verifier after noreturn thunk forward test");
 }
 
+// 条件 noreturn：glibc/gnulib @error / @error_at_line 在 status 非零时必然
+// 不返回；调用点后必须截断成 unreachable，不可达后继块被删除。
+bool testConditionalNoReturnErrorNonZeroTruncates() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-error-nonzero", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "error_nonzero_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *error = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "error", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "error_nonzero_caller",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *after = llvm::BasicBlock::Create(context, "after", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi,
+                llvm::ConstantInt::get(rdi->getValueType(), 1), "RDI");
+  builder.CreateCall(error);
+  builder.CreateBr(after);
+  builder.SetInsertPoint(after);
+  builder.CreateStore(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 7), sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  caller = module.getFunction("error_nonzero_caller");
+  bool ok = expect(caller != nullptr, "error nonzero caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  ok &= expect(caller->size() == 1,
+               "unreachable block after error(status != 0) survived");
+  const llvm::CallInst *call = findCallToName(*caller, "error");
+  ok &= expect(call != nullptr, "error call disappeared");
+  ok &= expect(call != nullptr && call->getNextNode() != nullptr &&
+                   llvm::isa<llvm::UnreachableInst>(call->getNextNode()),
+               "error(status != 0) call was not truncated to unreachable");
+  ok &= expect(blockEndsWithUnreachable(*caller, "entry"),
+               "error(status != 0) entry block does not end in unreachable");
+  return ok &&
+         verifyOk(module, "module failed verifier after error nonzero test");
+}
+
+// EDI 由 notdec.partial_write.i64.i32(..., 2, offset 0) 写成非零常量：同样
+// 属于可证明的 status != 0，@error_at_line 之后要截断。
+bool testConditionalNoReturnErrorAtLinePartialWriteTruncates() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-error-at-line-partial-write", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "error_at_line_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *errorAtLine = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "error_at_line", module);
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rdi->getType(), i32Type, 64, 32);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "error_at_line_caller",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *after = llvm::BasicBlock::Create(context, "after", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(partialWrite,
+                     {rdi, llvm::ConstantInt::get(i32Type, 2),
+                      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context),
+                                             0)});
+  builder.CreateCall(errorAtLine);
+  builder.CreateBr(after);
+  builder.SetInsertPoint(after);
+  builder.CreateStore(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 7), sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  caller = module.getFunction("error_at_line_caller");
+  bool ok = expect(caller != nullptr, "error_at_line caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  ok &= expect(caller->size() == 1,
+               "unreachable block after error_at_line(status != 0) survived");
+  const llvm::CallInst *call = findCallToName(*caller, "error_at_line");
+  ok &= expect(call != nullptr, "error_at_line call disappeared");
+  ok &= expect(call != nullptr && call->getNextNode() != nullptr &&
+                   llvm::isa<llvm::UnreachableInst>(call->getNextNode()),
+               "error_at_line(status != 0) call was not truncated to "
+               "unreachable");
+  ok &= expect(blockEndsWithUnreachable(*caller, "entry"),
+               "error_at_line entry block does not end in unreachable");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after error_at_line partial write "
+                   "test");
+}
+
+// status == 0：error 会正常返回，绝不能截断。
+bool testConditionalNoReturnErrorZeroStatusKeepsCode() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-error-zero", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "error_zero_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *error = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "error", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "error_zero_caller",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *after = llvm::BasicBlock::Create(context, "after", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi,
+                llvm::ConstantInt::get(rdi->getValueType(), 0), "RDI");
+  builder.CreateCall(error);
+  builder.CreateBr(after);
+  builder.SetInsertPoint(after);
+  builder.CreateStore(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 7), sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  caller = module.getFunction("error_zero_caller");
+  bool ok = expect(caller != nullptr, "error zero caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallInst *call = findCallToName(*caller, "error");
+  ok &= expect(call != nullptr, "error(0) call disappeared");
+  ok &= expect(call != nullptr && call->getNextNode() != nullptr &&
+                   !llvm::isa<llvm::UnreachableInst>(call->getNextNode()),
+               "error(status == 0) was incorrectly truncated");
+  bool hasReturn = false;
+  for (const llvm::BasicBlock &block : *caller) {
+    hasReturn |= llvm::isa<llvm::ReturnInst>(block.getTerminator());
+  }
+  ok &= expect(hasReturn, "code after error(status == 0) was not preserved");
+  return ok && verifyOk(module, "module failed verifier after error zero test");
+}
+
+// status 来自动态 load：不能证明非零，必须保留 fallthrough。
+bool testConditionalNoReturnErrorDynamicStatusKeepsCode() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-error-dynamic", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *dynamicStatus = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "error_dynamic_status");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "error_dynamic_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *error = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "error", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "error_dynamic_caller",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *after = llvm::BasicBlock::Create(context, "after", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Value *status = builder.CreateLoad(
+      llvm::Type::getInt64Ty(context), dynamicStatus, "status");
+  storeRegister(builder, rdi, status, "RDI");
+  builder.CreateCall(error);
+  builder.CreateBr(after);
+  builder.SetInsertPoint(after);
+  builder.CreateStore(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 7), sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  caller = module.getFunction("error_dynamic_caller");
+  bool ok = expect(caller != nullptr, "error dynamic caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallInst *call = findCallToName(*caller, "error");
+  ok &= expect(call != nullptr, "dynamic-status error call disappeared");
+  ok &= expect(call != nullptr && call->getNextNode() != nullptr &&
+                   !llvm::isa<llvm::UnreachableInst>(call->getNextNode()),
+               "error with dynamic status was incorrectly truncated");
+  bool hasReturn = false;
+  for (const llvm::BasicBlock &block : *caller) {
+    hasReturn |= llvm::isa<llvm::ReturnInst>(block.getTerminator());
+  }
+  ok &= expect(hasReturn,
+               "code after error with dynamic status was not preserved");
+  return ok &&
+         verifyOk(module, "module failed verifier after error dynamic test");
+}
+
+// status 写与 error 之间隔着普通调用：参数寄存器可能已被 clobber，不能截断。
+bool testConditionalNoReturnErrorHelperCallBlocksTruncation() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-error-helper-call", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "error_helper_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *helper = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "status_helper", module);
+  llvm::Function *error = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "error", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "error_helper_caller",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *after = llvm::BasicBlock::Create(context, "after", caller);
+  llvm::IRBuilder<> builder(entry);
+  storeRegister(builder, rdi,
+                llvm::ConstantInt::get(rdi->getValueType(), 1), "RDI");
+  builder.CreateCall(helper);
+  builder.CreateCall(error);
+  builder.CreateBr(after);
+  builder.SetInsertPoint(after);
+  builder.CreateStore(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 7), sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+
+  caller = module.getFunction("error_helper_caller");
+  bool ok = expect(caller != nullptr, "error helper caller is missing");
+  if (caller == nullptr) {
+    return false;
+  }
+  const llvm::CallInst *call = findCallToName(*caller, "error");
+  ok &= expect(call != nullptr, "error call after helper disappeared");
+  ok &= expect(call != nullptr && call->getNextNode() != nullptr &&
+                   !llvm::isa<llvm::UnreachableInst>(call->getNextNode()),
+               "error after a clobbering helper call was incorrectly "
+               "truncated");
+  bool hasReturn = false;
+  for (const llvm::BasicBlock &block : *caller) {
+    hasReturn |= llvm::isa<llvm::ReturnInst>(block.getTerminator());
+  }
+  ok &= expect(hasReturn,
+               "code after error following a helper call was not preserved");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after error helper call test");
+}
+
 } // namespace
 
 int main() {
@@ -1100,5 +1381,10 @@ int main() {
   ok &= testPreservedOrAddressTakenExternalThunkKept();
   ok &= testNonPureWrapperNotForwarded();
   ok &= testPureExternalThunkToNoReturnTruncatesCaller();
+  ok &= testConditionalNoReturnErrorNonZeroTruncates();
+  ok &= testConditionalNoReturnErrorAtLinePartialWriteTruncates();
+  ok &= testConditionalNoReturnErrorZeroStatusKeepsCode();
+  ok &= testConditionalNoReturnErrorDynamicStatusKeepsCode();
+  ok &= testConditionalNoReturnErrorHelperCallBlocksTruncation();
   return ok ? 0 : 1;
 }

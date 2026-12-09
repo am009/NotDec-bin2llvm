@@ -1312,8 +1312,24 @@ private:
       // 已知原型无返回类型（getopt/perror）或未知外部：按 Demand 观察到的
       // call_out 补单个互斥返回槽。已有返回槽的 shape 不改。
       if (!observedExternalReturns(calls).empty()) {
-        if (existing == ExternalShapes.end() && !hasKnownPrototype &&
-            InferredExternalDeclShapes.count(callee->getName().str()) != 0) {
+        if (existing == ExternalShapes.end() && hasKnownPrototype) {
+          // 0 参且无显式返回类型的已知原型（getpagesize/getuid/rand/...）在
+          // gatherExternalShapes 里因 shape 全空被跳过；调用点观察到的
+          // call_out 仍必须补成返回槽，否则返回值会被静默丢弃成 void。
+          const NativeExternalPrototype *prototype =
+              lookupNativeExternalPrototype(Prototypes, callee->getName());
+          if (prototype != nullptr && !prototype->NoReturn &&
+              prototype->MaxReturnRegisters > 0 && !prototype->TypedReturn &&
+              prototype->ReturnSlots.empty()) {
+            SignatureShape shape;
+            appendObservedExternalReturns(*callee, calls, shape);
+            if (!shape.Returns.empty()) {
+              existing = ExternalShapes.emplace(callee, std::move(shape)).first;
+            }
+          }
+        } else if (existing == ExternalShapes.end() && !hasKnownPrototype &&
+                   InferredExternalDeclShapes.count(callee->getName().str()) !=
+                       0) {
           existing =
               ExternalShapes.emplace(callee, SignatureShape{}).first;
         }

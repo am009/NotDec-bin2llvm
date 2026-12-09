@@ -2715,6 +2715,120 @@ const llvm::StoreInst *findStoreToGlobal(const llvm::Function &function,
   return nullptr;
 }
 
+// 0 参已知外部原型且没有显式 TypedReturn（getpagesize/getuid/rand/...）：
+// 调用点观察到的 RAX 低 32 位必须补成返回槽，声明从 void() 变成 i64()，
+// 调用点拿到返回值；不能退化回 RAX.clobber_read。
+bool testZeroArgKnownExternalObservedReturnMaterialized() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-zeroarg-known-return", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *sink = new llvm::GlobalVariable(
+      module, i32Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "getpagesize_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *getpagesize = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "getpagesize", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "call_getpagesize", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(getpagesize);
+  llvm::Value *wide = loadRegister(builder, rax, "RAX", "getpagesize.ret");
+  llvm::Value *low = builder.CreateTrunc(wide, i32Type, "getpagesize.low");
+  builder.CreateStore(low, sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  getpagesize = module.getFunction("getpagesize");
+  caller = module.getFunction("call_getpagesize");
+  ok &= expect(getpagesize != nullptr && caller != nullptr,
+               "getpagesize declaration/caller is missing");
+  if (getpagesize != nullptr) {
+    ok &= expect(getpagesize->getReturnType()->isIntegerTy(64),
+                 "zero-arg known external return was not materialized");
+    ok &= expect(getpagesize->arg_size() == 0 &&
+                     !getpagesize->getFunctionType()->isVarArg(),
+                 "zero-arg known external grew parameters");
+  }
+  if (caller != nullptr) {
+    llvm::CallBase *call = findCallTo(*caller, "getpagesize");
+    ok &= expect(call != nullptr, "getpagesize call disappeared");
+    ok &= expect(call != nullptr && call->getType()->isIntegerTy(64),
+                 "getpagesize call site did not receive the return value");
+  }
+  ok &= expect(countLoadsOfGlobal(module, rax) == 0,
+               "zero-arg known external left an RAX clobber read");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after zero-arg return test");
+}
+
+// 0 参且显式 MaxReturnRegisters=0 的 void 外部原型：即使调用点观察了 RAX，
+// 也不得补出返回值（声明与调用点都保持 void）。
+bool testZeroArgKnownVoidExternalObservedReturnStaysVoid() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-zeroarg-known-void", context);
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "zeroarg_void_sink");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "zeroarg_void_ext", module);
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "call_zeroarg_void", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(external);
+  builder.CreateStore(loadRegister(builder, rax, "RAX", "zeroarg_void.ret"),
+                      sink);
+  builder.CreateRetVoid();
+
+  (void)notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteOptions options;
+  notdec::bin2llvm::NativeExternalPrototype prototype;
+  prototype.FixedArgs = 0;
+  prototype.MaxReturnRegisters = 0;
+  options.ExternalPrototypes.emplace("zeroarg_void_ext", prototype);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module, options);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = summary.RemainingBoundaryNodes == 0;
+  external = module.getFunction("zeroarg_void_ext");
+  caller = module.getFunction("call_zeroarg_void");
+  ok &= expect(external != nullptr && caller != nullptr,
+               "zeroarg void external/caller is missing");
+  if (external != nullptr) {
+    ok &= expect(external->getReturnType()->isVoidTy(),
+                 "explicit void zero-arg external gained a return value");
+  }
+  if (caller != nullptr) {
+    llvm::CallBase *call = findCallTo(*caller, "zeroarg_void_ext");
+    ok &= expect(call != nullptr && call->getType()->isVoidTy(),
+                 "explicit void zeroarg call site gained a return value");
+  }
+  return ok &&
+         verifyOk(module,
+                  "module failed verifier after zeroarg void return test");
+}
+
 // 调用点 SP 不落在 notdec_stack.native+0 的场景：caller 先 sub rsp，使
 // 当前 SP = native frame + 16，第 7 个栈实参写在该槽。Phase 1 必须在
 // 删除 @RSP 写之前把 +16 固化到调用点；否则 Phase 3 会去 frame+0 找实参
@@ -4439,6 +4553,8 @@ int main() {
   ok &= testPassthroughToInferredUnknownExternalKeepsEntryParam();
   ok &= testVarArgPassthroughToInferredUnknownExternal();
   ok &= testKnownVoidExternalDeleteStaysVoid();
+  ok &= testZeroArgKnownExternalObservedReturnMaterialized();
+  ok &= testZeroArgKnownVoidExternalObservedReturnStaysVoid();
   ok &= testUdivti3ReturnsRaxAndRdxPair();
   ok &= testEraseDeadCalleeSavedStoreOnEscapedAndICmpFrame();
   ok &= testEraseMultiHopAndColdBlockPreservedCalleeSavedSaves();
