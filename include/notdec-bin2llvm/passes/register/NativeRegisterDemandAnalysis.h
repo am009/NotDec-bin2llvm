@@ -12,6 +12,7 @@
 
 namespace llvm {
 class CallBase;
+class CallInst;
 class Module;
 class raw_ostream;
 } // namespace llvm
@@ -105,6 +106,9 @@ struct NativeRegisterDemandSummary {
   std::vector<NativeRegisterDemandFunctionFacts> Functions;
   std::vector<NativeRegisterDemandCallsiteFacts> Callsites;
   std::vector<NativeRegisterDemandShapeFacts> Shapes;
+  // 每个 call_out 节点在节点坐标 [0, BitWidth) 上被 Phase 2 实际观察到的
+  // 位掩码。Phase 3 只对这里非零的位落 clobber_read。
+  std::map<const llvm::CallInst *, llvm::APInt> CallOutObserved;
   uint64_t DemandedValues = 0;
   uint64_t CallOutEdges = 0;
   uint64_t ExternalBoundaryReadBits = 0;

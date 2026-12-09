@@ -3059,6 +3059,123 @@ bool testInternalVarArgCrossRegisterCallOutMoveIsObserved() {
                   "module failed verifier after cross-register call_out move");
 }
 
+// 外部调用后的 ST0.call_out 被 store 到全局内存观察：ExternalReturn["ST0"]
+// 与 CallOutObserved[node] 都必须是全 80 位。
+bool testX87St0CallOutObservedByStore() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-x87-st0-observed", context);
+  attachTestAbi(module);
+  llvm::Type *i80 = llvm::Type::getIntNTy(context, 80);
+  llvm::GlobalVariable *st0 =
+      createRegisterGlobal(module, "ST0", i80, 0x1100, 10);
+  auto *sink = new llvm::GlobalVariable(
+      module, i80, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "st0_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "external_st0_source",
+      module);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "st0_store_root", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", root));
+  llvm::Value *pre = loadRegister(builder, st0, "ST0", "ST0.pre", 10);
+  builder.CreateCall(external);
+  llvm::CallInst *st0CallOut =
+      notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, st0,
+          i80, 80, 0, pre, "ST0.call_out");
+  builder.CreateStore(st0CallOut, sink);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.IrUnchanged,
+                   "demand analysis modified the module for x87 ST0");
+  bool sawCallsite = false;
+  for (const auto &callsite : summary.Callsites) {
+    if (callsite.CalleeName != "external_st0_source") {
+      continue;
+    }
+    sawCallsite = true;
+    auto it = callsite.ExternalReturn.find("ST0");
+    ok &= expect(it != callsite.ExternalReturn.end() &&
+                     it->second.getBitWidth() == 80 && it->second.isAllOnes(),
+                 "observed ST0 external return was not full 80 bits");
+  }
+  ok &= expect(sawCallsite, "external ST0 callsite facts missing");
+  auto observedIt = summary.CallOutObserved.find(st0CallOut);
+  ok &= expect(observedIt != summary.CallOutObserved.end() &&
+                   observedIt->second.getBitWidth() == 80 &&
+                   observedIt->second.isAllOnes(),
+               "observed ST0 call_out mask was not full 80 bits");
+  return ok && verifyOk(module,
+                        "module failed verifier after observed ST0 call_out");
+}
+
+// ST0.call_out 只被 notdec.x87.push 消费（非语义观察点）：不能把外部函数
+// 推成返回 ST0，也不能记录非零的 CallOutObserved。
+bool testX87St0CallOutUnobservedByPush() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-x87-st0-unobserved", context);
+  attachTestAbi(module);
+  llvm::Type *i80 = llvm::Type::getIntNTy(context, 80);
+  llvm::Type *fp80 = llvm::Type::getX86_FP80Ty(context);
+  llvm::GlobalVariable *st0 =
+      createRegisterGlobal(module, "ST0", i80, 0x1100, 10);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "external_no_st0_return",
+      module);
+  llvm::Function *push = notdec::bin2llvm::getOrInsertNativeX87Intrinsic(
+      module, "notdec.x87.push", llvm::Type::getVoidTy(context), {fp80},
+      false);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "st0_push_root", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", root));
+  llvm::Value *pre = loadRegister(builder, st0, "ST0", "ST0.pre", 10);
+  builder.CreateCall(external);
+  llvm::CallInst *st0CallOut =
+      notdec::bin2llvm::createNativeRegisterBoundary(
+          builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, st0,
+          i80, 80, 0, pre, "ST0.call_out");
+  builder.CreateCall(
+      push, {builder.CreateBitCast(st0CallOut, fp80, "ST0.push.value")});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  bool ok = expect(summary.IrUnchanged,
+                   "demand analysis modified the module for x87 ST0 push");
+  for (const auto &callsite : summary.Callsites) {
+    if (callsite.CalleeName != "external_no_st0_return") {
+      continue;
+    }
+    auto it = callsite.ExternalReturn.find("ST0");
+    ok &= expect(it == callsite.ExternalReturn.end() ||
+                     it->second.getBitWidth() == 0 || it->second.isZero(),
+                 "x87 push-only ST0 call_out was reported as external return");
+  }
+  auto observedIt = summary.CallOutObserved.find(st0CallOut);
+  ok &= expect(observedIt == summary.CallOutObserved.end() ||
+                   observedIt->second.getBitWidth() == 0 ||
+                   observedIt->second.isZero(),
+               "x87 push-only ST0 call_out was reported as observed");
+  return ok && verifyOk(module,
+                        "module failed verifier after unobserved ST0 call_out");
+}
+
 } // namespace
 
 int main() {
@@ -3097,5 +3214,7 @@ int main() {
   ok &= testExternalVarArgUntouchedTailDoesNotDemandEntry();
   ok &= testInternalVarArgSkipsCallOutTailWhenCallerDoesNotUseReg();
   ok &= testInternalVarArgCrossRegisterCallOutMoveIsObserved();
+  ok &= testX87St0CallOutObservedByStore();
+  ok &= testX87St0CallOutUnobservedByPush();
   return ok ? 0 : 1;
 }

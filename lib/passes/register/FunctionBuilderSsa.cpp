@@ -1740,7 +1740,10 @@ void FunctionBuilder::handleLocalCallBoundary(llvm::CallBase &call) {
       if (Options.IgnoredRegisters.count(unit.Name) != 0 ||
           isSegmentBaseUnit(unit.Name) ||
           callPreservesRegisterByAbi(unit) ||
-          isX87StackRegisterName(unit.Name)) {
+          // ST0 是 SysV x87 浮点返回输出槽，必须为它生成 call_out；
+          // ST1..ST7 只是窗口内部状态，不参与 ABI。
+          (isX87StackRegisterName(unit.Name) &&
+           Abi.Outputs.count(unit.Name) == 0)) {
         continue;
       }
       std::vector<RegisterRangeKey> ranges =
@@ -1849,7 +1852,10 @@ void FunctionBuilder::emitLocalExitAnchors() {
         const RegisterUnit &unit = *unitPtr;
         if (Options.IgnoredRegisters.count(unit.Name) != 0 ||
             isSegmentBaseUnit(unit.Name) ||
-            isX87StackRegisterName(unit.Name) ||
+            // 与 handleLocalCallBoundary 一致：ST0 是 ABI 输出槽，内部函数
+            // 返回 long double 时必须发 exit 锚点；ST1..ST7 仍跳过。
+            (isX87StackRegisterName(unit.Name) &&
+             Abi.Outputs.count(unit.Name) == 0) ||
             isAbiBoundaryZeroRegister(unit.Name)) {
           continue;
         }

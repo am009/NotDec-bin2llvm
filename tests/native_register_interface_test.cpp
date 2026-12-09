@@ -35,6 +35,51 @@ bool instructionTouchesRegister(const llvm::Instruction &inst,
   return false;
 }
 
+bool functionHasRegisterRead(const llvm::Function &function,
+                             llvm::GlobalVariable *global) {
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (load->getPointerOperand()->stripPointerCasts() == global) {
+        return true;
+      }
+      continue;
+    }
+    if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (std::optional<notdec::bin2llvm::NativeRegisterPartialReadInfo>
+              partial = notdec::bin2llvm::parseNativeRegisterPartialRead(
+                  *call)) {
+        if (partial->Global == global) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool valueDerivedFromCall(const llvm::Value *value,
+                          const llvm::CallBase *call) {
+  llvm::SmallVector<const llvm::Value *, 16> worklist{value};
+  llvm::SmallPtrSet<const llvm::Value *, 16> seen;
+  while (!worklist.empty()) {
+    const llvm::Value *current = worklist.pop_back_val();
+    if (current == nullptr || !seen.insert(current).second) {
+      continue;
+    }
+    if (current == call) {
+      return true;
+    }
+    const auto *inst = llvm::dyn_cast<llvm::Instruction>(current);
+    if (inst == nullptr || llvm::isa<llvm::CallBase>(inst)) {
+      continue;
+    }
+    for (const llvm::Use &operand : inst->operands()) {
+      worklist.push_back(operand.get());
+    }
+  }
+  return false;
+}
+
 bool moduleHasInstructionMetadata(llvm::Module &module,
                                   llvm::StringRef name) {
   for (llvm::Function &function : module) {
@@ -2252,6 +2297,10 @@ bool testKnownVoidExternalDeleteStaysVoid() {
       ok &= expect(call->getType()->isVoidTy(),
                    "_ZdlPv call site was given a return value");
     }
+    // RAX 在调用后被 store 观察，属于真正被观察的 clobber：已知 void 外部
+    // 函数不能提供返回槽，必须继续保留寄存器读。
+    ok &= expect(hasRegisterLoad(*caller, "RAX"),
+                 "observed RAX clobber_read was dropped for _ZdlPv");
   }
   return ok &&
          verifyOk(module, "module failed verifier after void delete test");
@@ -5259,6 +5308,279 @@ bool testVoidInternalCalleeDropsUnusedBoundaryCallInBeforeBodyRewrite() {
                    "module failed verifier after void internal call_in drop");
 }
 
+// 无原型未知外部函数连续调用两次，每次 fstpt：调用后的 @ST0 读是真实
+// long double 返回值，必须重建为 x86_fp80 返回；两次结果分别落进对应栈槽，
+// 不能残留 @ST0/@ST1 寄存器读。
+bool testX87UnknownExternalFstptReturnsFp80() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-x87-unknown-fstpt", context);
+  attachTestAbi(module);
+  llvm::Type *i80 = llvm::Type::getIntNTy(context, 80);
+  llvm::Type *fp80 = llvm::Type::getX86_FP80Ty(context);
+  llvm::GlobalVariable *st0 =
+      createRegisterGlobal(module, "ST0", i80, 0x1100, 10);
+  llvm::GlobalVariable *st1 =
+      createRegisterGlobal(module, "ST1", i80, 0x1110, 10);
+  auto *slot0 = new llvm::GlobalVariable(
+      module, i80, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "fstpt_slot0");
+  auto *slot1 = new llvm::GlobalVariable(
+      module, i80, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "fstpt_slot1");
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *unknownLd = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "unknown_ld", module);
+  llvm::Function *pop = notdec::bin2llvm::getOrInsertNativeX87Intrinsic(
+      module, "notdec.x87.pop", fp80, {}, false);
+  llvm::Function *user = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "x87_two_unknown_calls", module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", user));
+
+  auto loadWindowShift = [&](llvm::GlobalVariable *reg, llvm::StringRef name) {
+    llvm::LoadInst *load = builder.CreateLoad(i80, reg, name);
+    load->setMetadata("notdec.x87.window.shift",
+                      llvm::MDNode::get(context, {}));
+    return load;
+  };
+  auto emitFstpt = [&](llvm::GlobalVariable *slot, llvm::StringRef suffix) {
+    llvm::Value *returned = loadRegister(
+        builder, st0, "ST0", ("st0." + suffix).str(), 10);
+    builder.CreateStore(returned, slot);
+    llvm::Value *shifted =
+        loadWindowShift(st1, ("st1.shift." + suffix).str());
+    storeRegister(builder, st0, shifted, "ST0", 10);
+    llvm::Value *popped = builder.CreateCall(pop);
+    llvm::Value *poppedBits = builder.CreateBitCast(
+        popped, i80, ("pop." + suffix + ".bits").str());
+    storeRegister(builder, st1, poppedBits, "ST1", 10);
+  };
+
+  // ST1 在第一次 fstpt 前先有本地定义，避免窗口搬移退化成入口寄存器读。
+  storeRegister(builder, st1, llvm::ConstantInt::get(i80, 0), "ST1", 10);
+  builder.CreateCall(unknownLd);
+  emitFstpt(slot0, "first");
+  builder.CreateCall(unknownLd);
+  emitFstpt(slot1, "second");
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  unknownLd = module.getFunction("unknown_ld");
+  user = module.getFunction("x87_two_unknown_calls");
+  bool ok = expect(unknownLd != nullptr && user != nullptr,
+                   "x87 fstpt functions disappeared after rewrite");
+  if (!ok) {
+    return false;
+  }
+  ok &= expect(unknownLd->getReturnType()->isX86_FP80Ty(),
+               "unknown_ld was not rebuilt to return x86_fp80");
+  ok &= expect(unknownLd->getFunctionType()->getNumParams() == 0,
+               "unknown_ld gained unexpected parameters");
+
+  std::vector<llvm::CallBase *> calls;
+  for (llvm::Instruction &inst : llvm::instructions(*user)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call != nullptr && call->getCalledFunction() == unknownLd) {
+      calls.push_back(call);
+    }
+  }
+  ok &= expect(calls.size() == 2,
+               "x87 fstpt function does not keep two unknown_ld calls");
+  if (calls.size() == 2) {
+    ok &= expect(calls[0]->getType()->isX86_FP80Ty() &&
+                     calls[1]->getType()->isX86_FP80Ty(),
+                 "unknown_ld calls were not typed as x86_fp80 returns");
+    const llvm::StoreInst *store0 = findStoreToGlobal(*user, slot0);
+    const llvm::StoreInst *store1 = findStoreToGlobal(*user, slot1);
+    ok &= expect(store0 != nullptr && store1 != nullptr,
+                 "fstpt stack slot stores are missing");
+    ok &= expect(store0 != nullptr &&
+                     valueDerivedFromCall(store0->getValueOperand(), calls[0]),
+                 "first fstpt slot did not receive the first call result");
+    ok &= expect(store1 != nullptr &&
+                     valueDerivedFromCall(store1->getValueOperand(), calls[1]),
+                 "second fstpt slot did not receive the second call result");
+  }
+  ok &= expect(!functionHasRegisterRead(*user, st0),
+               "x87 fstpt function kept an @ST0 register read");
+  ok &= expect(!functionHasRegisterRead(*user, st1),
+               "x87 fstpt function kept an @ST1 register read");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "boundary nodes survived x87 fstpt rewrite");
+  return ok && verifyOk(module,
+                        "module failed verifier after x87 fstpt rewrite");
+}
+
+// 内部 long double 返回链 caller -> mid -> leaf：leaf 写 ST0，mid 调 leaf
+// 后把 ST0 返回给 caller，caller 读 ST0 存全局。mid/leaf 都必须重建为
+// x86_fp80 返回，且不能有 ST0/ST1 形参或残留寄存器读。
+bool testX87InternalLongDoubleReturnChain() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-x87-internal-long-double", context);
+  attachTestAbi(module);
+  llvm::Type *i80 = llvm::Type::getIntNTy(context, 80);
+  llvm::GlobalVariable *st0 =
+      createRegisterGlobal(module, "ST0", i80, 0x1100, 10);
+  llvm::GlobalVariable *st1 =
+      createRegisterGlobal(module, "ST1", i80, 0x1110, 10);
+  auto *sink = new llvm::GlobalVariable(
+      module, i80, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "long_double_sink");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *leaf = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "long_double_leaf",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", leaf));
+    storeRegister(builder, st0, llvm::ConstantInt::get(i80, 0x1234), "ST0",
+                  10);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *mid = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "long_double_mid", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", mid));
+    builder.CreateCall(leaf);
+    llvm::Value *returned = loadRegister(builder, st0, "ST0", "leaf.ret", 10);
+    storeRegister(builder, st0, returned, "ST0", 10);
+    builder.CreateRetVoid();
+  }
+
+  llvm::Function *caller = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "long_double_caller",
+      module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", caller));
+    builder.CreateCall(mid);
+    llvm::Value *returned = loadRegister(builder, st0, "ST0", "mid.ret", 10);
+    builder.CreateStore(returned, sink);
+    builder.CreateRetVoid();
+  }
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  leaf = module.getFunction("long_double_leaf");
+  mid = module.getFunction("long_double_mid");
+  caller = module.getFunction("long_double_caller");
+  bool ok = expect(leaf != nullptr && mid != nullptr && caller != nullptr,
+                   "internal long double functions disappeared");
+  if (!ok) {
+    return false;
+  }
+  for (llvm::Function *function : {leaf, mid}) {
+    ok &= expect(function->getReturnType()->isX86_FP80Ty(),
+                 "internal long double function did not return x86_fp80");
+    ok &= expect(function->arg_size() == 0,
+                 "internal long double function grew ST0/ST1 parameters");
+    ok &= expect(!functionHasRegisterRead(*function, st0),
+                 "internal long double function kept an @ST0 register read");
+    ok &= expect(!functionHasRegisterRead(*function, st1),
+                 "internal long double function kept an @ST1 register read");
+  }
+  const llvm::CallBase *leafCall = findCallTo(*mid, "long_double_leaf");
+  ok &= expect(leafCall != nullptr && leafCall->getType()->isX86_FP80Ty(),
+               "mid does not consume leaf's x86_fp80 return");
+  const llvm::CallBase *midCall = findCallTo(*caller, "long_double_mid");
+  ok &= expect(midCall != nullptr && midCall->getType()->isX86_FP80Ty(),
+               "caller does not consume mid's x86_fp80 return");
+  const llvm::StoreInst *sinkStore = findStoreToGlobal(*caller, sink);
+  ok &= expect(sinkStore != nullptr && midCall != nullptr &&
+                   valueDerivedFromCall(sinkStore->getValueOperand(), midCall),
+               "caller did not store mid's long double return");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "boundary nodes survived internal long double rewrite");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after internal long double chain");
+}
+
+// 未观察的 ST0.call_out 只经 x87 窗口搬移进入 notdec.x87.push：外部函数
+// 不能因此获得 ST0 返回，也不能生成 ST0.clobber_read（@ST0 load）。
+bool testX87UnobservedCallOutThroughPushStaysZero() {
+  llvm::LLVMContext context;
+  llvm::Module module("interface-x87-unobserved-push", context);
+  attachTestAbi(module);
+  llvm::Type *i80 = llvm::Type::getIntNTy(context, 80);
+  llvm::Type *fp80 = llvm::Type::getX86_FP80Ty(context);
+  llvm::GlobalVariable *st0 =
+      createRegisterGlobal(module, "ST0", i80, 0x1100, 10);
+  llvm::GlobalVariable *st1 =
+      createRegisterGlobal(module, "ST1", i80, 0x1110, 10);
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "unknown_no_fp", module);
+  llvm::Function *push = notdec::bin2llvm::getOrInsertNativeX87Intrinsic(
+      module, "notdec.x87.push", llvm::Type::getVoidTy(context), {fp80},
+      false);
+  llvm::Function *user = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "x87_push_only_user",
+      module);
+  llvm::IRBuilder<> builder(
+      llvm::BasicBlock::Create(context, "entry", user));
+
+  auto loadWindowShift = [&](llvm::GlobalVariable *reg, llvm::StringRef name) {
+    llvm::LoadInst *load = builder.CreateLoad(i80, reg, name);
+    load->setMetadata("notdec.x87.window.shift",
+                      llvm::MDNode::get(context, {}));
+    return load;
+  };
+
+  builder.CreateCall(external);
+  llvm::Value *st0Value = loadWindowShift(st0, "pushed.st0");
+  storeRegister(builder, st1, st0Value, "ST1", 10);
+  llvm::Value *pushValue = loadWindowShift(st1, "pushed.st1");
+  builder.CreateCall(
+      push, {builder.CreateBitCast(pushValue, fp80, "pushed.fp80")});
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  notdec::bin2llvm::NativeRegisterInterfaceRewriteSummary summary =
+      notdec::bin2llvm::runNativeRegisterInterfaceRewrite(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  external = module.getFunction("unknown_no_fp");
+  user = module.getFunction("x87_push_only_user");
+  bool ok = expect(external != nullptr && user != nullptr,
+                   "x87 push-only functions disappeared");
+  if (!ok) {
+    return false;
+  }
+  ok &= expect(external->getReturnType()->isVoidTy(),
+               "unobserved ST0 call_out gave unknown_no_fp an ST0 return");
+  const llvm::CallBase *externalCall = findCallTo(*user, "unknown_no_fp");
+  ok &= expect(externalCall != nullptr && externalCall->getType()->isVoidTy(),
+               "unobserved ST0 call_out typed the external call result");
+  ok &= expect(!functionHasRegisterRead(*user, st0),
+               "unobserved ST0 call_out produced an @ST0 clobber_read");
+  ok &= expect(summary.RemainingBoundaryNodes == 0,
+               "boundary nodes survived x87 push-only rewrite");
+  return ok && verifyOk(module,
+                        "module failed verifier after x87 push-only rewrite");
+}
+
 } // namespace
 
 int main() {
@@ -5316,5 +5638,8 @@ int main() {
   ok &= testTwoLevelVcallThroughScratchRegisterStoreLoad();
   ok &= testEscapedFrameViaStoredPointerValueKeepsArgumentSaves();
   ok &= testVoidInternalCalleeDropsUnusedBoundaryCallInBeforeBodyRewrite();
+  ok &= testX87UnknownExternalFstptReturnsFp80();
+  ok &= testX87InternalLongDoubleReturnChain();
+  ok &= testX87UnobservedCallOutThroughPushStaysZero();
   return ok ? 0 : 1;
 }

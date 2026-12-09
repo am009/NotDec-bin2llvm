@@ -1099,6 +1099,20 @@ private:
     return it == CallsiteDemand.end() ? nullptr : it->second;
   }
 
+  // call_out 节点在节点坐标上被 Phase 2 实际观察到的位；缺失或位宽为 0
+  // 时返回全 0。Phase 3 只对这些位落 clobber_read，未观察位填 0。
+  llvm::APInt callOutObservedMask(const llvm::CallInst *node,
+                                  unsigned width) const {
+    if (node != nullptr) {
+      auto it = Demand.CallOutObserved.find(node);
+      if (it != Demand.CallOutObserved.end() &&
+          it->second.getBitWidth() != 0) {
+        return it->second.zextOrTrunc(width);
+      }
+    }
+    return llvm::APInt(width, 0);
+  }
+
   std::set<std::string>
   observedExternalReturns(llvm::ArrayRef<const llvm::CallBase *> calls) const {
     std::set<std::string> observed;
@@ -3251,11 +3265,21 @@ private:
           }
         }
       }
-      // 保底：无法承载的位（clobber 但没有返回槽）落寄存器读。
+      // 保底：无法承载的位（clobber 但没有返回槽）只在 Phase 2 真正观察到
+      // 时落寄存器读；未观察位填 0，与 buildEntryValue 的 EntryObserved 门控
+      // 一致，绝不用 poison/undef。
       llvm::Value *fallback = nullptr;
       if (coveredBits.size() < width) {
-        fallback = registerRead(builder, info->Global, offset, width,
-                                unitName(info->Global) + ".clobber_read");
+        llvm::APInt uncovered(width, 0);
+        for (unsigned bit = 0; bit < width; ++bit) {
+          if (coveredBits.count(bit) == 0) {
+            uncovered.setBit(bit);
+          }
+        }
+        if (!(uncovered & callOutObservedMask(node, width)).isZero()) {
+          fallback = registerRead(builder, info->Global, offset, width,
+                                  unitName(info->Global) + ".clobber_read");
+        }
       }
       llvm::Value *assembled =
           assembleBits(builder, parts, width, fallback,
@@ -3671,9 +3695,15 @@ private:
         continue;
       }
       llvm::IRBuilder<> builder(node);
-      llvm::Value *value =
-          registerRead(builder, info->Global, info->BitOffset, info->BitWidth,
-                       unitName(info->Global) + ".clobber_read");
+      llvm::Value *value = nullptr;
+      if (callOutObservedMask(node, info->BitWidth).isZero()) {
+        // 没有被任何语义 sink 观察到：未观察位直接填 0。
+        value = llvm::ConstantInt::get(node->getType(), 0);
+      } else {
+        value = registerRead(builder, info->Global, info->BitOffset,
+                             info->BitWidth,
+                             unitName(info->Global) + ".clobber_read");
+      }
       if (value == nullptr) {
         continue;
       }

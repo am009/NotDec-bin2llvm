@@ -3764,6 +3764,11 @@ private:
     if (wanted.isZero()) {
       return;
     }
+    llvm::APInt &nodeObserved = CallOutObserved[node];
+    if (nodeObserved.getBitWidth() != info.BitWidth) {
+      nodeObserved = llvm::APInt(info.BitWidth, 0);
+    }
+    nodeObserved |= bits.zextOrTrunc(info.BitWidth);
     llvm::CallBase *owner = ownerOf(*node, info);
     llvm::Function *callee =
         owner != nullptr ? owner->getCalledFunction() : nullptr;
@@ -3790,10 +3795,19 @@ private:
     llvm::APInt outputMask = abiOutputMask(info.Global) & nodeMask;
     llvm::APInt outBits = wanted & outputMask;
     if (!outBits.isZero()) {
-      ExternalReturn[caller][info.Global] |= outBits;
+      llvm::APInt &functionReturn = ExternalReturn[caller][info.Global];
+      if (functionReturn.getBitWidth() != width) {
+        functionReturn = llvm::APInt(width, 0);
+      }
+      functionReturn |= outBits;
       if (owner != nullptr) {
-        CallsiteFacts[owner].ExternalReturn[unitNameForGlobal(info.Global)] |=
-            outBits;
+        llvm::APInt &callsiteReturn =
+            CallsiteFacts[owner].ExternalReturn[unitNameForGlobal(
+                info.Global)];
+        if (callsiteReturn.getBitWidth() != width) {
+          callsiteReturn = llvm::APInt(width, 0);
+        }
+        callsiteReturn |= outBits;
       }
     }
     llvm::APInt rest = wanted & ~outputMask;
@@ -4122,6 +4136,7 @@ private:
     summary.MissingEntryChannelBits = MissingEntryChannelBits;
     summary.IrUnchanged = beforeInstructionCount == afterInstructionCount &&
                           beforeMetadataCount == afterMetadataCount;
+    summary.CallOutObserved = std::move(CallOutObserved);
     return summary;
   }
 
@@ -4241,6 +4256,7 @@ private:
   std::map<llvm::Function *, std::map<llvm::GlobalVariable *, llvm::APInt>>
       ExternalReturn;
   std::map<llvm::CallBase *, NativeRegisterDemandCallsiteFacts> CallsiteFacts;
+  std::map<const llvm::CallInst *, llvm::APInt> CallOutObserved;
   uint64_t DemandedValuesSeen = 0;
   uint64_t CallOutEdgeCount = 0;
   uint64_t MissingEntryChannelBits = 0;

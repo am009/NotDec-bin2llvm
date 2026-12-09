@@ -68,6 +68,24 @@ const llvm::CallInst *firstBoundary(llvm::Function &function,
   return nullptr;
 }
 
+bool hasBoundaryForUnit(
+    llvm::Function &function,
+    notdec::bin2llvm::NativeRegisterBoundaryKind kind,
+    llvm::GlobalVariable *global) {
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    std::optional<notdec::bin2llvm::NativeRegisterBoundaryInfo> info =
+        notdec::bin2llvm::parseNativeRegisterBoundary(*call);
+    if (info && info->Kind == kind && info->Global == global) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const llvm::CallInst *findCallToName(llvm::Function &function,
                                      llvm::StringRef name) {
   for (llvm::Instruction &inst : llvm::instructions(function)) {
@@ -1365,6 +1383,78 @@ bool testConditionalNoReturnErrorHelperCallBlocksTruncation() {
                    "module failed verifier after error helper call test");
 }
 
+// x87 ST0 是 SysV long double 返回槽：调用后读 @ST0 必须物化成
+// notdec.reg.call_out，函数出口写 @ST0 必须物化成 notdec.reg.exit。ST1
+// 只是窗口内部状态，仍不能生成 call_out/exit；x87 也绝不通过 call_in 传参。
+bool testLocalX87St0CallOutAndExit() {
+  llvm::LLVMContext context;
+  llvm::Module module("local-ssa-x87-st0-boundary", context);
+  attachTestAbi(module);
+  llvm::Type *i80 = llvm::Type::getIntNTy(context, 80);
+  llvm::GlobalVariable *st0 =
+      createRegisterGlobal(module, "ST0", i80, 0x1100, 10);
+  llvm::GlobalVariable *st1 =
+      createRegisterGlobal(module, "ST1", i80, 0x1110, 10);
+
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *external = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "x87_returning_external",
+      module);
+  llvm::Function *function = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "x87_st0_user", module);
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(external);
+  llvm::Value *returned =
+      loadRegister(builder, st0, "ST0", "x87.returned", 10);
+  storeRegister(builder, st0, returned, "ST0", 10);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeLocalRegisterSSASummary summary =
+      notdec::bin2llvm::runNativeLocalRegisterSSA(module);
+  if (::getenv("NOTDEC_DEBUG_LOCALSSA_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+
+  llvm::Function *rewritten = module.getFunction("x87_st0_user");
+  bool ok = expect(rewritten != nullptr, "x87 ST0 user function missing");
+  if (rewritten == nullptr) {
+    return false;
+  }
+  ok &= expect(summary.CallOutNodes >= 1,
+               "local SSA did not create an ST0 call_out");
+  ok &= expect(summary.ExitAnchors >= 1,
+               "local SSA did not create an ST0 exit anchor");
+  ok &= expect(hasBoundaryForUnit(
+                   *rewritten,
+                   notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, st0),
+               "ST0 call_out boundary missing");
+  ok &= expect(hasBoundaryForUnit(
+                   *rewritten,
+                   notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, st0),
+               "ST0 exit anchor missing");
+  ok &= expect(!hasBoundaryForUnit(
+                   *rewritten,
+                   notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, st0),
+               "ST0 must not be passed through call_in");
+  ok &= expect(!hasBoundaryForUnit(
+                   *rewritten,
+                   notdec::bin2llvm::NativeRegisterBoundaryKind::CallIn, st1),
+               "ST1 must not be passed through call_in");
+  ok &= expect(!hasBoundaryForUnit(
+                   *rewritten,
+                   notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, st1),
+               "ST1 must not get a call_out boundary");
+  ok &= expect(!hasBoundaryForUnit(
+                   *rewritten,
+                   notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, st1),
+               "ST1 must not get an exit anchor");
+  return ok &&
+         verifyOk(module, "module failed verifier after x87 ST0 boundary test");
+}
+
 } // namespace
 
 int main() {
@@ -1386,5 +1476,6 @@ int main() {
   ok &= testConditionalNoReturnErrorZeroStatusKeepsCode();
   ok &= testConditionalNoReturnErrorDynamicStatusKeepsCode();
   ok &= testConditionalNoReturnErrorHelperCallBlocksTruncation();
+  ok &= testLocalX87St0CallOutAndExit();
   return ok ? 0 : 1;
 }
