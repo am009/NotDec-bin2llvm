@@ -1,6 +1,6 @@
 # dsh 命令行委派任务使用说明
 
-用户明确指定的时候，只需要规划，不要实际去做，而是将规划的步骤分解，交由dsh去执行。阅读本文档了解dsh的用法。当前还在完善这种工作模式，因此也可以改进DSH-AGENT.md的内容。
+用户明确指定的时候，只需要规划，不要实际去做，而是将规划的步骤分解，交由dsh去执行。阅读本文档（`workflow/DSH-AGENT.md`）了解dsh的用法。当前还在完善这种工作模式，因此也可以改进本文件内容。
 默认权限：完全访问（danger-full-access）+ 无人值守（approval: never）
 
 ## 1. 这是什么
@@ -115,7 +115,7 @@
    - **每单默认新开独立 session**（不复用 `--session-id`），避免上下文膨胀与旧假设污染。
 3. **单工单单目标（先溯源再拆单）**：
    - 拆单前先由编排者用 `--register-read-audit`、`--register-read-trace` 和真实 IR 抽查定位根因；不要把无关问题塞进同一个 `dsh` 会话；
-   - 若两个独立根因改动文件集零交集，可利用主/副双 worktree 并行派发（见 §10）。
+   - 若多个独立根因改动文件集零交集，可利用 `scripts/get-worktree.sh` 分配多个独立 worktree 并行派发（见 §10）。
 4. **编排者强制二次审计（不盲信 `dsh` 自报结果）**：
    每轮 `dsh` 退出后，编排者必须依次核查：
    - 退出码为 `0` 且 `final.reason.kind == "completed"`；
@@ -213,17 +213,25 @@ TASK
   `tail -n 8 run.jsonl | jq -c '{type, step, tool: (.name // .tool // null)}'`
 - 不要对失败、超时、被取消的运行自动重试；先读 `final.reason` / `error` 再判断。
 
-## 10. 并发与双 worktree 并行
+## 10. 并发与多 worktree 池并行
 
 - 一个会话同一时刻只允许一个写者。同一 `session-id` 并行调用会报
   “already owned by an active write handle”。
 - 需要并行：不要传 `--session-id`，每路各跑一个新会话，各自记录 sessionId 与独立的 `/tmp/dsh-*.jsonl` / `.err` 路径。
-- **双 worktree 并行开发规范**：
-  - 主 worktree：`/sn640/NotDec/external/NotDec-bin2llvm`（`main`）；副 worktree：`/sn640/NotDec-bin2llvm2`（`dev`，拥有独立 `build/` 目录）；
-  - 派发副 worktree 工单前，先让它追上 `main` 最新 commit（`git -C /sn640/NotDec-bin2llvm2 reset --hard main`），在任务里 `cd /sn640/NotDec-bin2llvm2` 执行；
-  - 并行的两路工单改动文件集尽量零交集，且避免两路同时重链大型二进制 `notdec-native-llvm` 抢占内存（小单测可安全并行）；
+- **多 worktree 池并行开发规范（无数量上限）**：
+  - 主 worktree：`/sn640/NotDec/external/NotDec-bin2llvm`（`main`）；所有并发开发工作树统一由 `scripts/get-worktree.sh` 在顶层 `worktrees/NotDec-bin2llvm1`、`NotDec-bin2llvm2`、`NotDec-bin2llvm3` ... 下动态分配与回收（内置全局 `flock` 文件锁防止并发竞争）；
+  - 派发工单前，先分配一个独立 worktree 并拿到路径：
+    ```bash
+    WT=$(/sn640/NotDec/external/NotDec-bin2llvm/scripts/get-worktree.sh allocate <branch-name>)
+    ```
+    脚本会自动寻找第一个无 `LOCK` 文件的槽位（不足则新建），重置到 `main` 最新 commit、保留独立 `build/` 缓存、创建新分支并写入 `LOCK`；然后在任务里 `cd "$WT"` 执行；
+  - 并行的各路工单改动文件集尽量零交集，且避免多路同时重链大型二进制 `notdec-native-llvm` 争抢内存（小单测可安全并行）；
   - 编排者在任一 worktree 有活跃 `dsh` 期间，不要编辑**该** worktree 里的任何文件（包括文档/日志），等其退出后再审计、更新日志并提交；
-  - 合流方式：副 worktree 审完提交后，执行 `git -C /sn640/NotDec-bin2llvm2 rebase main`，再到主 worktree 执行 `git merge --ff-only dev` 线性合并，并在合流后统一跑阶段性增量验收。
+  - 合流与回收：在 `$WT` 审完提交后，执行 `git -C "$WT" rebase main` 并复测，再持 `flock worktrees/MERGE-LOCK` 让主 worktree 的 `main` 分支与工作区 fast-forward 过去（`git merge --ff-only <branch-name>`，禁止非快进 merge commit），最后释放 `MERGE-LOCK` 与 worktree 锁并删除已合并分支：
+    ```bash
+    /sn640/NotDec/external/NotDec-bin2llvm/scripts/get-worktree.sh free "$WT"
+    git -C /sn640/NotDec/external/NotDec-bin2llvm branch -d <branch-name>
+    ```
 
 ## 11. 常见现象与处理
 
