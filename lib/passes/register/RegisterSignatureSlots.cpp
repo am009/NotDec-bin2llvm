@@ -528,11 +528,11 @@ void appendInternalStackParams(
       found->second = *slot;
     }
   }
-  // 同偏移合并之后，再处理"包含式重叠"：callee 对同一段栈对象既读宽
-  // i128，又读子字段 i64/i32（甚至后者的偏移比宽槽更靠后）。这些子槽完全
-  // 落在更宽整型槽的区间内，必须折叠进外层槽，由 rewriteStackParamLoads
-  // 按相对位偏移提取；否则会生成 stack+8.arg / stack+32.arg 两个重叠形参，
-  // 调用点无法同时绑定。
+  // 同偏移合并之后再做区间归并：完全包含的子槽折叠进外层槽，部分重叠
+  // 区间扩张为并集整型槽（见 retained 循环）。callee 对同一段栈对象既读
+  // 宽 i128，又读子字段 i64/i32（甚至后者的偏移比宽槽更靠后）时，必须由
+  // rewriteStackParamLoads 按相对位偏移提取；否则会生成 stack+8.arg /
+  // stack+32.arg 两个重叠形参，调用点无法同时绑定。
   std::vector<NativeSignatureSlot> ordered;
   ordered.reserve(stackSlots.size());
   for (const auto &[offset, slot] : stackSlots) {
@@ -550,23 +550,34 @@ void appendInternalStackParams(
   std::vector<NativeSignatureSlot> retained;
   retained.reserve(ordered.size());
   for (const NativeSignatureSlot &slot : ordered) {
-    bool contained = false;
-    const bool integerSlot = slot.LlvmType != nullptr &&
-                             slot.LlvmType->isIntegerTy();
-    if (integerSlot) {
-      for (const NativeSignatureSlot &outer : retained) {
-        if (outer.LlvmType == nullptr || !outer.LlvmType->isIntegerTy()) {
-          continue;
-        }
-        if (outer.StackOffset <= slot.StackOffset &&
-            slot.StackOffset + slot.StackSize <=
-                outer.StackOffset + outer.StackSize) {
-          contained = true;
-          break;
-        }
-      }
+    if (retained.empty()) {
+      retained.push_back(slot);
+      continue;
     }
-    if (!contained) {
+    // ordered 已按 (StackOffset asc, StackSize desc) 排序且 retained 区间
+    // 互不重叠，所以只有最后一个 retained 能与当前 slot 重叠。
+    NativeSignatureSlot &prev = retained.back();
+    const uint64_t prevEnd = prev.StackOffset + prev.StackSize;
+    const uint64_t slotEnd = slot.StackOffset + slot.StackSize;
+    if (slot.StackOffset >= prevEnd) {
+      retained.push_back(slot);
+      continue;
+    }
+    // 完全包含在 prev 内：直接丢弃（不再要求两边都是整数类型；宽槽的
+    // 提取/local alloca 已能承载 x86_fp80/i80 等子读）。
+    if (slotEnd <= prevEnd) {
+      continue;
+    }
+    // 部分重叠：并集不超过 64 字节时把 prev 扩张为整型槽，否则保守保留
+    // 原 slot（两个重叠形参），不强行捏造超宽类型。
+    uint64_t mergedSize = slotEnd - prev.StackOffset;
+    if (mergedSize <= 64) {
+      prev.Kind = NativeSignatureSlotKind::IntegerStack;
+      prev.StackSize = static_cast<uint32_t>(mergedSize);
+      prev.SizeBits = static_cast<uint32_t>(mergedSize * 8);
+      prev.LlvmType = llvm::IntegerType::get(function.getContext(),
+                                             prev.SizeBits);
+    } else {
       retained.push_back(slot);
     }
   }

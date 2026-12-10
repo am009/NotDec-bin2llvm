@@ -24,6 +24,7 @@ constexpr llvm::StringLiteral CallInPrefix("notdec.reg.call_in.");
 constexpr llvm::StringLiteral CallOutPrefix("notdec.reg.call_out.");
 constexpr llvm::StringLiteral ExitPrefix("notdec.reg.exit.");
 constexpr llvm::StringLiteral CallsiteMetadata("notdec.callsite");
+constexpr llvm::StringLiteral CallsiteSpPrefix("notdec.register.callsite_sp.");
 
 std::optional<uint32_t> parseWidth(llvm::StringRef text) {
   if (!text.consume_front("i")) {
@@ -290,6 +291,66 @@ parseNativeRegisterBoundary(const llvm::CallBase &call) {
     }
   }
   return info;
+}
+
+bool isNativeCallsiteSpName(llvm::StringRef name) {
+  return name.starts_with(CallsiteSpPrefix);
+}
+
+llvm::CallInst *createNativeCallsiteSp(llvm::IRBuilderBase &builder,
+                                       llvm::Value *spValue,
+                                       uint64_t callsiteId) {
+  if (spValue == nullptr || !spValue->getType()->isIntegerTy()) {
+    return nullptr;
+  }
+  llvm::Module *module = nullptr;
+  if (builder.GetInsertBlock() != nullptr) {
+    module = builder.GetInsertBlock()->getModule();
+  } else if (auto *inst = llvm::dyn_cast<llvm::Instruction>(spValue)) {
+    module = inst->getModule();
+  } else if (auto *argument = llvm::dyn_cast<llvm::Argument>(spValue)) {
+    module = argument->getParent()->getParent();
+  }
+  if (module == nullptr) {
+    return nullptr;
+  }
+  unsigned bitWidth = spValue->getType()->getIntegerBitWidth();
+  std::string name =
+      (CallsiteSpPrefix + "i" + llvm::Twine(bitWidth)).str();
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(module->getContext()),
+      {spValue->getType(), llvm::Type::getInt64Ty(module->getContext())},
+      /*isVarArg=*/false);
+  llvm::FunctionCallee callee =
+      module->getOrInsertFunction(name, functionType);
+  auto *function = llvm::cast<llvm::Function>(callee.getCallee());
+  markAnchorBoundaryAttributes(*function);
+  llvm::CallInst *call = builder.CreateCall(
+      function, {spValue, builder.getInt64(callsiteId)});
+  if (callsiteId != 0) {
+    setNativeRegisterCallsiteId(*call, callsiteId);
+  }
+  return call;
+}
+
+std::optional<std::pair<llvm::Value *, uint64_t>>
+parseNativeCallsiteSp(const llvm::CallBase &call) {
+  llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr || !isNativeCallsiteSpName(callee->getName())) {
+    return std::nullopt;
+  }
+  if (call.arg_size() != 2u) {
+    return std::nullopt;
+  }
+  uint64_t callsiteId = 0;
+  if (auto *constant =
+          llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(1))) {
+    callsiteId = constant->getZExtValue();
+  }
+  if (callsiteId == 0) {
+    callsiteId = getNativeRegisterCallsiteId(call);
+  }
+  return std::make_pair(call.getArgOperand(0), callsiteId);
 }
 
 } // namespace notdec::bin2llvm

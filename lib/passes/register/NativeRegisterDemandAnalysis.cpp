@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -191,8 +192,9 @@ bool nativeFrameEscapes(llvm::AllocaInst &frame) {
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
         llvm::Function *callee = call->getCalledFunction();
         if (callee != nullptr &&
-            callee->getName() == "notdec.register.native_frame.keep" &&
-            llvm::is_contained(call->args(), value)) {
+            ((callee->getName() == "notdec.register.native_frame.keep" &&
+              llvm::is_contained(call->args(), value)) ||
+             isNativeCallsiteSpName(callee->getName()))) {
           continue;
         }
         return true;
@@ -577,6 +579,49 @@ private:
         }
         case NativeRegisterBoundaryKind::Entry:
           break;
+        }
+      }
+    }
+    // 动态 SP 锚点归属：与 call_in 同规则——按 callsiteId 查候选，单个
+    // 直接取，多个在同块内向前找第一条同 id 可分析调用。
+    for (llvm::Function &function : Module) {
+      if (function.isDeclaration()) {
+        continue;
+      }
+      for (llvm::Instruction &inst : llvm::instructions(function)) {
+        auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (call == nullptr) {
+          continue;
+        }
+        std::optional<std::pair<llvm::Value *, uint64_t>> spInfo =
+            parseNativeCallsiteSp(*call);
+        if (!spInfo) {
+          continue;
+        }
+        llvm::CallBase *owner = nullptr;
+        if (spInfo->second != 0 && call->getFunction() != nullptr) {
+          auto it = CallsiteById.find({call->getFunction(), spInfo->second});
+          if (it != CallsiteById.end() && !it->second.empty()) {
+            if (it->second.size() == 1) {
+              owner = it->second.front();
+            } else {
+              owner = callsiteForwardInBlock(*call, spInfo->second);
+            }
+          }
+        }
+        if (owner == nullptr && spInfo->second == 0) {
+          // 无编号锚点（兼容手写 IR）：同块向后第一条可分析调用即归属。
+          for (llvm::Instruction *cursor = call->getNextNode();
+               cursor != nullptr; cursor = cursor->getNextNode()) {
+            auto *candidate = llvm::dyn_cast<llvm::CallBase>(cursor);
+            if (candidate != nullptr && isAnalyzableCall(*candidate)) {
+              owner = candidate;
+              break;
+            }
+          }
+        }
+        if (owner != nullptr) {
+          CallsiteSpByOwner[owner] = call;
         }
       }
     }
@@ -1160,6 +1205,13 @@ private:
     if (function == nullptr) {
       return std::nullopt;
     }
+    // 动态 SP 调用点没有可静态映射到 native frame 的偏移：绝不能回退到
+    // `return delta`（那把调用点 SP 假定成 frame+0，会把无关局部变量的
+    // store 误传成栈实参）。实参值由 initializeOutgoingStackArguments
+    // 的动态分支按锚点 SP 仿射偏移单独播种。
+    if (CallsiteSpByOwner.count(&call) != 0) {
+      return std::nullopt;
+    }
     int64_t delta = static_cast<int64_t>(slot.StackOffset) -
                     static_cast<int64_t>(Abi.StackShift);
     if (std::optional<int64_t> spOffset = callsiteStackPointerOffset(call)) {
@@ -1209,12 +1261,321 @@ private:
     return cached->second;
   }
 
+  // 仿射整数分解：剥离带常量操作数的 add/sub（最多 16 层，带溢出检查），
+  // 返回 {基底值, 常量偏移}，使 base = root + constOffset。
+  std::pair<llvm::Value *, int64_t> decomposeAffineInt(llvm::Value *value) {
+    llvm::Value *root = value;
+    int64_t offset = 0;
+    for (unsigned depth = 0; depth < 16; ++depth) {
+      auto *binary = llvm::dyn_cast_or_null<llvm::BinaryOperator>(root);
+      if (binary == nullptr) {
+        break;
+      }
+      auto signedConstant = [](llvm::Value *operand,
+                               int64_t &result) -> bool {
+        auto *constant = llvm::dyn_cast<llvm::ConstantInt>(operand);
+        if (constant == nullptr || constant->getBitWidth() > 64) {
+          return false;
+        }
+        result = constant->getSExtValue();
+        return true;
+      };
+      int64_t constant = 0;
+      if (binary->getOpcode() == llvm::Instruction::Add) {
+        if (signedConstant(binary->getOperand(1), constant)) {
+          if ((constant > 0 && offset > std::numeric_limits<int64_t>::max() - constant) ||
+              (constant < 0 && offset < std::numeric_limits<int64_t>::min() - constant)) {
+            break;
+          }
+          offset += constant;
+          root = binary->getOperand(0);
+          continue;
+        }
+        if (signedConstant(binary->getOperand(0), constant)) {
+          if ((constant > 0 && offset > std::numeric_limits<int64_t>::max() - constant) ||
+              (constant < 0 && offset < std::numeric_limits<int64_t>::min() - constant)) {
+            break;
+          }
+          offset += constant;
+          root = binary->getOperand(1);
+          continue;
+        }
+        break;
+      }
+      if (binary->getOpcode() == llvm::Instruction::Sub &&
+          signedConstant(binary->getOperand(1), constant)) {
+        if ((constant > 0 && offset < std::numeric_limits<int64_t>::min() + constant) ||
+            (constant < 0 && offset > std::numeric_limits<int64_t>::max() + constant)) {
+          break;
+        }
+        offset -= constant;
+        root = binary->getOperand(0);
+        continue;
+      }
+      break;
+    }
+    return {root, offset};
+  }
+
+  // 把指针解析为相对动态 SP（spRoot + spConst）的字节偏移：穿透 pointer
+  // casts、GEP 常量字节偏移与 inttoptr，整数基底经仿射分解后必须与
+  // spRoot 是同一 SSA 值。
+  std::optional<int64_t> resolveDynamicSpAddress(llvm::Value *pointer,
+                                                  llvm::Value *spRoot,
+                                                  int64_t spConst,
+                                                  const llvm::DataLayout &layout) {
+    if (pointer == nullptr || spRoot == nullptr) {
+      return std::nullopt;
+    }
+    llvm::Value *current = pointer;
+    int64_t gepOffset = 0;
+    for (unsigned depth = 0; depth < 16; ++depth) {
+      current = current->stripPointerCasts();
+      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(current)) {
+        llvm::APInt byteOffset(
+            layout.getIndexSizeInBits(gep->getPointerAddressSpace()), 0);
+        if (!gep->accumulateConstantOffset(layout, byteOffset)) {
+          return std::nullopt;
+        }
+        int64_t delta = byteOffset.getSExtValue();
+        if ((delta > 0 && gepOffset > std::numeric_limits<int64_t>::max() - delta) ||
+            (delta < 0 && gepOffset < std::numeric_limits<int64_t>::min() - delta)) {
+          return std::nullopt;
+        }
+        gepOffset += delta;
+        current = gep->getPointerOperand();
+        continue;
+      }
+      if (auto *intToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(current)) {
+        current = intToPtr->getOperand(0);
+        break;
+      }
+      return std::nullopt;
+    }
+    auto [root, constOffset] = decomposeAffineInt(current);
+    if (root == spRoot) {
+      __int128 total =
+          static_cast<__int128>(gepOffset) + constOffset - spConst;
+      if (total > std::numeric_limits<int64_t>::max() ||
+          total < std::numeric_limits<int64_t>::min()) {
+        return std::nullopt;
+      }
+      return static_cast<int64_t>(total);
+    }
+    // 兜底：Phase 1 simplification 可能把 (sp + C) 重结合成等价仿射形
+    // （如 (entry - dyn) + 8 => (entry + 8) - dyn）。按带符号叶多重集
+    // 比较 addr 与 sp（spRoot + spConst）的仿射形：叶全等时二者只差
+    // 常量（i64 add/sub 环上精确成立），仍是同一动态 SP 基底。
+    auto affineForm = [](llvm::Value *value,
+                         std::map<llvm::Value *, int64_t> &coeff,
+                         __int128 &constant) -> bool {
+      llvm::SmallVector<std::pair<llvm::Value *, int64_t>, 32> worklist;
+      worklist.push_back({value, 1});
+      unsigned budget = 64;
+      while (!worklist.empty()) {
+        if (budget-- == 0) {
+          return false;
+        }
+        auto [leaf, sign] = worklist.pop_back_val();
+        if (auto *constantInt = llvm::dyn_cast<llvm::ConstantInt>(leaf)) {
+          if (constantInt->getBitWidth() > 64) {
+            return false;
+          }
+          constant += static_cast<__int128>(sign) *
+                      constantInt->getSExtValue();
+          continue;
+        }
+        if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(leaf)) {
+          if (binary->getOpcode() == llvm::Instruction::Add) {
+            worklist.push_back({binary->getOperand(0), sign});
+            worklist.push_back({binary->getOperand(1), sign});
+            continue;
+          }
+          if (binary->getOpcode() == llvm::Instruction::Sub) {
+            worklist.push_back({binary->getOperand(0), sign});
+            worklist.push_back({binary->getOperand(1), -sign});
+            continue;
+          }
+        }
+        int64_t &entry = coeff[leaf];
+        entry += sign;
+        if (entry == 0) {
+          coeff.erase(leaf);
+        }
+      }
+      return true;
+    };
+    std::map<llvm::Value *, int64_t> addrCoeff;
+    std::map<llvm::Value *, int64_t> spCoeff;
+    __int128 addrConstant = gepOffset;
+    __int128 spConstant = 0;
+    if (!affineForm(current, addrCoeff, addrConstant) ||
+        !affineForm(spRoot, spCoeff, spConstant)) {
+      return std::nullopt;
+    }
+    spConstant += spConst;
+    if (addrCoeff != spCoeff) {
+      return std::nullopt;
+    }
+    __int128 total = addrConstant - spConstant;
+    if (total > std::numeric_limits<int64_t>::max() ||
+        total < std::numeric_limits<int64_t>::min()) {
+      return std::nullopt;
+    }
+    return static_cast<int64_t>(total);
+  }
+
+  // 动态 SP 调用点的到达写收集：有界反向 CFG（budget=256），遇到任何
+  // 中间可分析调用立即停住该路径（保守视为 clobber，绝不跨调用窃取
+  // 旧 push）；解析不到 SP 仿射基底、也非 NativeFrame 的未知 RAM store
+  // 同样停住该路径。
+  void collectDynamicStackStoresBefore(llvm::CallBase &call,
+                                       llvm::Value *spValue, int64_t delta,
+                                       uint64_t size,
+                                       llvm::SmallVectorImpl<llvm::StoreInst *>
+                                           &out) {
+    llvm::Function *function = call.getFunction();
+    if (function == nullptr || spValue == nullptr || size == 0 ||
+        call.getParent() == nullptr) {
+      return;
+    }
+    const llvm::DataLayout &layout = Module.getDataLayout();
+    auto [spRoot, spConst] = decomposeAffineInt(spValue);
+    const int64_t wantedEnd = delta + static_cast<int64_t>(size);
+    NativeStackAddressAnalysis *analysis = stackAnalysis(*function);
+    llvm::SmallPtrSet<llvm::StoreInst *, 16> emitted;
+    auto emit = [&](llvm::StoreInst *store) {
+      if (store != nullptr && emitted.insert(store).second) {
+        out.push_back(store);
+      }
+    };
+    enum class Path { Open, Killed, Blocked };
+    uint64_t blockBudget = 256;
+    bool budgetExhausted = false;
+    auto scanBlock = [&](llvm::BasicBlock *block, bool onlyBefore) -> Path {
+      if (blockBudget == 0) {
+        budgetExhausted = true;
+        return Path::Blocked;
+      }
+      --blockBudget;
+      for (auto it = block->rbegin(); it != block->rend(); ++it) {
+        llvm::Instruction &inst = *it;
+        if (onlyBefore && !inst.comesBefore(&call)) {
+          continue;
+        }
+        if (auto *candidate = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+          if (isAnalyzableCall(*candidate)) {
+            return Path::Blocked;
+          }
+          continue;
+        }
+        auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+        if (store == nullptr) {
+          continue;
+        }
+        uint64_t storeSize =
+            layout.getTypeStoreSize(store->getValueOperand()->getType())
+                .getFixedValue();
+        if (storeSize == 0) {
+          continue;
+        }
+        if (std::optional<int64_t> relative = resolveDynamicSpAddress(
+                store->getPointerOperand(), spRoot, spConst, layout)) {
+          int64_t begin = *relative;
+          int64_t end = begin + static_cast<int64_t>(storeSize);
+          if (begin < wantedEnd && delta < end) {
+            emit(store);
+            if (begin <= delta && end >= wantedEnd) {
+              return Path::Killed;
+            }
+          }
+          continue;
+        }
+        // @SP 全局本身的写不是 RAM 写，不 clobber 栈实参区。
+        if (StackPointer != nullptr &&
+            store->getPointerOperand()->stripPointerCasts() ==
+                StackPointer) {
+          continue;
+        }
+        if (analysis != nullptr) {
+          if (std::optional<NativeStackAddress> address =
+                  analysis->addressForPointer(store->getPointerOperand());
+              address &&
+              address->Kind == NativeStackAddressKind::NativeFrame) {
+            continue;
+          }
+        }
+        // 未知 RAM store 可能别名动态栈槽：保守停住该路径。
+        return Path::Blocked;
+      }
+      return Path::Open;
+    };
+    llvm::BasicBlock *initialBlock = call.getParent();
+    Path initial = scanBlock(initialBlock, /*onlyBefore=*/true);
+    if (initial != Path::Open || budgetExhausted) {
+      return;
+    }
+    llvm::SmallVector<llvm::BasicBlock *, 32> worklist;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> visitedBlocks;
+    for (llvm::BasicBlock *predecessor : llvm::predecessors(initialBlock)) {
+      worklist.push_back(predecessor);
+    }
+    while (!worklist.empty() && !budgetExhausted) {
+      llvm::BasicBlock *block = worklist.pop_back_val();
+      if (block == nullptr || !visitedBlocks.insert(block).second) {
+        continue;
+      }
+      if (scanBlock(block, /*onlyBefore=*/false) != Path::Open ||
+          budgetExhausted) {
+        continue;
+      }
+      for (llvm::BasicBlock *predecessor : llvm::predecessors(block)) {
+        worklist.push_back(predecessor);
+      }
+    }
+  }
+
   // 调用点的传出栈实参槽是 store 的另一类观察者：槽位在 callee 入口坐标
   // [StackOffset, StackOffset+Size) 上。按调用点的当前 SP 映射回 caller 的
   // native frame，再把最近到达 store 的 value 纳入使用闭包。
   void initializeOutgoingStackArguments(llvm::CallBase &call) {
     llvm::Function *function = call.getFunction();
     if (function == nullptr || !isAnalyzableCall(call)) {
+      return;
+    }
+    // 动态 SP 调用点：没有静态帧映射，按锚点固化的 %sp_at_call 仿射偏移
+    // 找到达 store，把其 value 纳入观察根（不跨中间可分析调用）。
+    if (auto ownerIt = CallsiteSpByOwner.find(&call);
+        ownerIt != CallsiteSpByOwner.end()) {
+      std::optional<std::pair<llvm::Value *, uint64_t>> spInfo =
+          parseNativeCallsiteSp(*ownerIt->second);
+      if (!spInfo || spInfo->first == nullptr) {
+        return;
+      }
+      for (const NativeSignatureSlot &slot : outgoingStackSlots(call)) {
+        int64_t delta = static_cast<int64_t>(slot.StackOffset) -
+                        static_cast<int64_t>(Abi.StackShift);
+        uint64_t size = slot.StackSize;
+        if (size == 0) {
+          llvm::Type *type = slotType(slot);
+          if (type == nullptr || !type->isSized()) {
+            continue;
+          }
+          size = Module.getDataLayout()
+                     .getTypeStoreSize(type)
+                     .getFixedValue();
+        }
+        if (size == 0) {
+          continue;
+        }
+        llvm::SmallVector<llvm::StoreInst *, 8> reachingStores;
+        collectDynamicStackStoresBefore(call, spInfo->first, delta, size,
+                                        reachingStores);
+        for (llvm::StoreInst *store : reachingStores) {
+          enqueue(store->getValueOperand(),
+                  fullMaskFor(store->getValueOperand()));
+        }
+      }
       return;
     }
     auto framesIt = FrameBases.find(function);
@@ -4421,6 +4782,9 @@ private:
       CallIns;
   std::map<llvm::CallBase *, std::map<RegisterRangeKey, llvm::CallInst *>>
       CallOuts;
+  // 动态 SP 调用点归属：owner 调用 -> 其 callsite_sp 锚点（index 按
+  // callsiteId 建立，与 CallIns 的归属规则一致）。
+  llvm::DenseMap<llvm::CallBase *, llvm::CallInst *> CallsiteSpByOwner;
   std::map<llvm::Function *, std::vector<llvm::CallBase *>> Callers;
   llvm::DenseMap<llvm::Value *, llvm::APInt> Demand;
   std::deque<llvm::Value *> Worklist;

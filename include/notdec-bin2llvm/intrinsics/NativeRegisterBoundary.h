@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace llvm {
 class CallBase;
@@ -102,5 +103,19 @@ llvm::CallInst *createNativeRegisterBoundary(
 
 std::optional<NativeRegisterBoundaryInfo>
 parseNativeRegisterBoundary(const llvm::CallBase &call);
+
+// 动态 SP 调用点锚点：Phase 1 在无法静态解析调用点 SP 偏移（VLA/alloca
+// 后 SP 为动态值）时，发出 `call void @notdec.register.callsite_sp.iW(iW %sp, i64 id)`
+// 把调用瞬间的全宽 SP SSA 值固化下来，供 Phase 2/3 按仿射偏移找回出栈实参。
+// 接口重建结束前会被擦除，不进入最终 IR。前缀 `notdec.register.` 已被
+// isNotDecRegisterHelperCall 自动排除，不是普通外部调用。
+bool isNativeCallsiteSpName(llvm::StringRef name);
+
+llvm::CallInst *createNativeCallsiteSp(llvm::IRBuilderBase &builder,
+                                       llvm::Value *spValue,
+                                       uint64_t callsiteId);
+
+std::optional<std::pair<llvm::Value *, uint64_t>>
+parseNativeCallsiteSp(const llvm::CallBase &call);
 
 } // namespace notdec::bin2llvm

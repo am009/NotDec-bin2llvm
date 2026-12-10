@@ -221,7 +221,9 @@ void attachCallsiteVarArgHintMetadata(
 // 看到清理后的 IR，无法再重建该偏移；没有它时 ABI 栈实参槽会被错误地
 // 映射到 native frame+0。
 void captureCallsiteStackPointerOffsets(llvm::Module &module,
-                                        llvm::StringRef stackPointerName) {
+                                        llvm::StringRef stackPointerName,
+                                        llvm::DenseSet<llvm::CallBase *>
+                                            &dynamicSpCallsites) {
   if (stackPointerName.empty()) {
     return;
   }
@@ -235,26 +237,47 @@ void captureCallsiteStackPointerOffsets(llvm::Module &module,
     if (function.isDeclaration() || function.empty()) {
       continue;
     }
-    std::optional<std::pair<llvm::AllocaInst *, int64_t>> frame =
-        nativeFrameOrigin(function);
-    if (!frame) {
-      continue;
-    }
-    // nativeFrameOrigin 把 alloca 起点定位在 EntrySP - frameSize。
-    int64_t frameSize = -frame->second;
-    if (frameSize <= 0) {
-      continue;
-    }
-    // 叶函数没有可分析的调用点，没必要为它建整函数的栈地址定点。
+    // 叶函数没有可分析的调用点，没必要为它建整函数的栈地址定点；函数内
+    // 没有写过 SP（直接 store 或 partial_write）时动态 SP 不存在，也不登记。
     bool hasCall = false;
+    bool hasStackPointerStore = false;
     for (llvm::Instruction &inst : llvm::instructions(function)) {
-      auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (call != nullptr && isAnalyzableCall(*call)) {
-        hasCall = true;
-        break;
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (isAnalyzableCall(*call)) {
+          hasCall = true;
+        }
+        if (std::optional<NativeRegisterPartialWriteInfo> partial =
+                parseNativeRegisterPartialWrite(*call);
+            partial && partial->Global == stackPointer) {
+          hasStackPointerStore = true;
+        }
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (store->getPointerOperand()->stripPointerCasts() ==
+            stackPointer) {
+          hasStackPointerStore = true;
+        }
       }
     }
     if (!hasCall) {
+      continue;
+    }
+    std::optional<std::pair<llvm::AllocaInst *, int64_t>> frame =
+        nativeFrameOrigin(function);
+    // nativeFrameOrigin 把 alloca 起点定位在 EntrySP - frameSize。
+    int64_t frameSize = frame ? -frame->second : 0;
+    if (!frame || frameSize <= 0) {
+      // 没有静态栈帧时，SP 被写过即意味着当前 SP 是动态值：所有可分析
+      // 调用点都登记为动态，由 builder 发 callsite_sp 锚点固化 SP SSA 值。
+      if (hasStackPointerStore) {
+        for (llvm::Instruction &inst : llvm::instructions(function)) {
+          auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+          if (call != nullptr && isAnalyzableCall(*call)) {
+            dynamicSpCallsites.insert(call);
+          }
+        }
+      }
       continue;
     }
     NativeStackAddressAnalysis analysis(function, stackPointer,
@@ -266,30 +289,35 @@ void captureCallsiteStackPointerOffsets(llvm::Module &module,
       }
       std::optional<NativeStackAddress> address =
           analysis.stackPointerBefore(*call);
-      if (!address) {
-        continue;
-      }
+      bool resolved = false;
       int64_t frameOffset = 0;
-      if (address->Kind == NativeStackAddressKind::NativeFrame) {
-        // 其它 alloca 的偏移不能套到本函数的 notdec_stack.native 上。
-        if (address->Base != frame->first) {
-          continue;
+      if (address) {
+        if (address->Kind == NativeStackAddressKind::NativeFrame) {
+          // 其它 alloca 的偏移不能套到本函数的 notdec_stack.native 上。
+          if (address->Base == frame->first) {
+            frameOffset = address->Offset;
+            resolved = true;
+          }
+        } else if (address->Kind ==
+                   NativeStackAddressKind::EntryStackPointer) {
+          // frame 覆盖 [EntrySP - frameSize, EntrySP)，入口偏移 entryOff
+          // 对应的帧内偏移是 entryOff + frameSize。
+          frameOffset = address->Offset - frame->second;
+          resolved = true;
         }
-        frameOffset = address->Offset;
-      } else if (address->Kind == NativeStackAddressKind::EntryStackPointer) {
-        // frame 覆盖 [EntrySP - frameSize, EntrySP)，入口偏移 entryOff
-        // 对应的帧内偏移是 entryOff + frameSize。
-        frameOffset = address->Offset - frame->second;
-      } else {
+      }
+      if (resolved && frameOffset >= 0 && frameOffset < frameSize) {
+        llvm::Metadata *fields[] = {llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(i64, frameOffset))};
+        call->setMetadata("notdec.callsite_sp_offset",
+                          llvm::MDNode::get(module.getContext(), fields));
         continue;
       }
-      if (frameOffset < 0 || frameOffset >= frameSize) {
-        continue;
+      // 解析不到合法静态帧偏移（动态 SP / 越界）且 SP 被写过：登记为动态
+      // 调用点，后续由 builder 固化调用瞬间的 SP SSA 值。
+      if (hasStackPointerStore) {
+        dynamicSpCallsites.insert(call);
       }
-      llvm::Metadata *fields[] = {llvm::ConstantAsMetadata::get(
-          llvm::ConstantInt::get(i64, frameOffset))};
-      call->setMetadata("notdec.callsite_sp_offset",
-                        llvm::MDNode::get(module.getContext(), fields));
     }
   }
 }
@@ -590,7 +618,9 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   AbiFacts abi = collectAbiFacts(module, units);
   // 必须在 vararg 改写 / spill-reload 前向等前置规整之前采集：这些步骤可能
   // 删除或改写 @RSP 的 store。也必须在 builder 删除 @RSP 读写之前。
-  captureCallsiteStackPointerOffsets(module, abi.StackPointer);
+  llvm::DenseSet<llvm::CallBase *> dynamicSpCallsites;
+  captureCallsiteStackPointerOffsets(module, abi.StackPointer,
+                                     dynamicSpCallsites);
 
   if (options.RunPreNormalization && options.EnableVarArgRecovery) {
     // 变参序言恢复：否则保存区会把 6 个 GPR + 8 个 XMM 全变成假形参。
@@ -809,6 +839,7 @@ runNativeLocalRegisterSSA(llvm::Module &module,
   printLocalTiming("summary", localSecondsSince(tPhase));
   tPhase = std::chrono::steady_clock::now();
   SignatureRewriteState signatureState;
+  signatureState.DynamicSpCallsites = dynamicSpCallsites;
   signatureState.LocalEvidenceSlots = evidenceSlots;
   signatureState.LocalExternalShapes = &externalShapes;
   signatureState.LocalExternalCallsiteShapes = &externalCallsiteShapes;

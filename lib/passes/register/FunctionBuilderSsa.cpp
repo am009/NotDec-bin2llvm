@@ -1230,6 +1230,76 @@ void FunctionBuilder::emitLocalCallEvidence(llvm::CallBase &call) {
     if (block == nullptr) {
       return;
     }
+    // 动态 SP 调用点：调用瞬间的全宽 SP SSA 值经临时锚点固化，Phase 2/3
+    // 靠它按仿射偏移找回压栈实参。这里不能用 readRangeBefore——它会经
+    // transferRangeBlockUntil 重入当前块的 transfer 并可能物化调用链，
+    // 当前正处在 transferRangeBlockUntil 的回调里；先试已覆盖的当前值，
+    // 否则逐段取 localRangeValueAtCall 再拼装。
+    if (SignatureState.DynamicSpCallsites.count(&call) != 0 &&
+        EmittedCallsiteSp.insert(&call).second) {
+      const RegisterUnit *spUnit = unitForName(Abi.StackPointer);
+      if (spUnit != nullptr) {
+        unsigned fullWidth = registerBitWidth(*spUnit);
+        llvm::Value *spValue = nullptr;
+        if (fullWidth != 0) {
+          spValue = resolve(tryCurrentCoveredAccess(
+              spUnit->Global, 0, fullWidth, &call,
+              "RSP.callsite_sp.covered"));
+          if (spValue == nullptr) {
+            std::vector<RegisterRangeKey> ranges =
+                plannedRangesCovering(spUnit->Global, 0, fullWidth);
+            std::vector<llvm::Value *> segments;
+            segments.reserve(ranges.size());
+            bool complete = !ranges.empty();
+            for (const RegisterRangeKey &range : ranges) {
+              llvm::Value *segment =
+                  localRangeValueAtCall(*block, range, call);
+              if (segment == nullptr ||
+                  segment->getType() != rangeType(range)) {
+                complete = false;
+                break;
+              }
+              segments.push_back(segment);
+            }
+            if (complete) {
+              if (ranges.size() == 1 && ranges.front().BitOffset == 0 &&
+                  ranges.front().BitWidth == fullWidth) {
+                spValue = segments.front();
+              } else if (llvm::Value *common =
+                             tryCommonExtractSourceAccess(
+                                 ranges, segments, 0, fullWidth, &call,
+                                 "RSP.callsite_sp.common")) {
+                spValue = resolve(common);
+              } else {
+                auto *resultType =
+                    llvm::IntegerType::get(Function.getContext(), fullWidth);
+                llvm::Value *result =
+                    llvm::ConstantInt::get(resultType, 0);
+                bool assembled = true;
+                for (size_t index = 0; index < ranges.size(); ++index) {
+                  const RegisterRangeKey &range = ranges[index];
+                  result = insertBitsIntoInteger(
+                      result, segments[index], range.BitWidth,
+                      range.BitOffset, &call, "RSP.callsite_sp.part_insert");
+                  if (result == nullptr) {
+                    assembled = false;
+                    break;
+                  }
+                }
+                if (assembled) {
+                  spValue = resolve(result);
+                }
+              }
+            }
+          }
+        }
+        if (spValue != nullptr && spValue->getType()->isIntegerTy()) {
+          llvm::IRBuilder<> builder(&call);
+          (void)createNativeCallsiteSp(builder, spValue,
+                                       callsiteIdFor(call));
+        }
+      }
+    }
     llvm::Function *callee = call.getCalledFunction();
     // 需要调用前值的 range 分三类：
     // 1) callee 可能读的位（内部函数按 facts 的 MayUseEntry；这是实参值本身，

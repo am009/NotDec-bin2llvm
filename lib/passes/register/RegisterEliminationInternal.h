@@ -377,6 +377,10 @@ struct SignatureRewriteState {
   // operands, so the later register-store liveness pass must not treat them as
   // users of @RDI/@RSI/... globals.
   std::set<const llvm::CallBase *> RewrittenCalls;
+  // 动态 SP（VLA/alloca 后 SP 不再是静态帧偏移）的可分析调用点：
+  // captureCallsiteStackPointerOffsets 登记，FunctionBuilder 在这些调用点
+  // 发出 notdec.register.callsite_sp 锚点固化调用瞬间的 SP SSA 值。
+  llvm::DenseSet<llvm::CallBase *> DynamicSpCallsites;
 };
 
 enum class AbiConvention { External, Internal };
@@ -1130,6 +1134,8 @@ private:
   uint64_t NextLocalCallsiteId = 1;
   // 同一 (call, range) 的证据锚点只生成一次：transfer 可能因为回退重放同一块。
   std::set<std::pair<llvm::CallBase *, RegisterRangeKey>> EmittedCallEvidence;
+  // 同一调用点的 callsite_sp 锚点只生成一次（transfer 回退重放时防重）。
+  llvm::DenseSet<llvm::CallBase *> EmittedCallsiteSp;
   std::map<llvm::GlobalVariable *, std::set<uint64_t>> RangeBoundaries;
   std::map<llvm::GlobalVariable *, std::vector<RegisterRangeKey>> PlannedRanges;
   std::map<CallRangeValueKey, llvm::Value *> CallRangeValues;
