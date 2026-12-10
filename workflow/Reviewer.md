@@ -44,12 +44,13 @@
    - 允许修改的文件范围与精确行号段；
    - 禁止 `dsh` 执行 `git commit`、`git push`、全量 `ctest` 或修改范围外文件；
    - 独立的 `/tmp/dsh-<branch>-<step>.jsonl` 与 `.err` 路径；
-   - 轻量验收命令（仅编跑目标小单测 + 必要时的 LLVM 22 `llvm-as`/`opt -passes=verify`）。
+   - 轻量验收命令（仅编跑目标小单测 + 必要时的 LLVM 22 `llvm-as`/`opt -passes=verify`）；
+   - 要求 `dsh` 最终汇报附证据包（见 `workflow/DSH-AGENT.md` §6.1 第 5 条：改动统计、测试 pass/fail 计数、代表 case 审计前后关键行、verify 结果、限行 IR 抽检片段；原始完整输出落盘给出路径，不要粘大段原文进最终报告）。
 3. 任一 `dsh` 运行期间，**严禁**你同时编辑 `$WT` 内的任何文件。
 4. `dsh` 退出后，必须执行强制二次审计（绝不盲信 `dsh` 自报结果）：
    - 校验退出码为 `0` 且 `final.reason.kind == "completed"`（若 `exit=124` 超时，按 `workflow/DSH-AGENT.md` §9 先查 `git diff` 与 `.jsonl` 末尾）；
-   - 通读 `git -C "$WT" status -s` 与完整 `git -C "$WT" diff`，审查 soundness、边界条件与代码风格；
-   - 独立复跑目标单元测试，以及对日志中的代表性 Bench case 做增量重跑与 `--register-read-audit` / 真实 IR 语义核对；
+   - 从该 `.jsonl` 只提取最终报告核对证据包，并按分级回读审计（见 `workflow/DSH-AGENT.md` §6.1 第 5 条）：先看 `git -C "$WT" status -s` 与 `git -C "$WT" diff --stat`，再按文件分段读 `git diff -- <file>` 审查 soundness、边界条件与代码风格（白名单外文件一经出现即全量读）；全部回读输出限行，禁止整文件 `cat` 大体积 `out.ll`/完整编译日志（用定向 `grep` 抽检）；
+   - 独立复跑最小相关目标单元测试，以及对日志中的 1 个代表性 Bench case 做增量重跑与 `--register-read-audit` / 真实 IR 语义核对（不重复全量验证）；
    - 若审计未通过：分析问题后向 `dsh` 下发新的聚焦纠偏工单（默认新开独立 session），直到完全通过。
 5. 将改动摘要、测试结果、复现 case 前后指标对比与 IR 抽检结论追加写入 `$WT/logs/YYYYMMDD-NN-<topic>-plan.md` 末尾，并在 `$WT` 中完成本地提交：
    ```bash
