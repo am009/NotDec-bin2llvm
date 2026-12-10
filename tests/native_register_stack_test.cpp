@@ -3634,6 +3634,409 @@ bool testStackAddressAnalysisHandlesLoopAndConflictingJoin() {
                         "module failed verifier after stack address RPO test");
 }
 
+// 尾声检查后的成功块若有遵循模块 ABI 的外部尾调用，标志写必死；已知非变参
+// 原型（free）还 clobber RAX 而不读它。变参（printf 读 AL/RAX）与未知外部
+// 调用对 RAX 必须保守保留，序言保存随之保留。
+bool testStackCanaryTailCallExternalClobbersFlagsAndScratchRegister() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-canary-tail-call-external", context);
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  auto *voidType = llvm::FunctionType::get(llvm::Type::getVoidTy(context), {});
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *cf = createRegisterGlobal(module, "CF", i8Type, 0, 1);
+  llvm::GlobalVariable *of = createRegisterGlobal(module, "OF", i8Type, 0, 1);
+  llvm::GlobalVariable *sf = createRegisterGlobal(module, "SF", i8Type, 0, 1);
+  llvm::GlobalVariable *pf = createRegisterGlobal(module, "PF", i8Type, 0, 1);
+  llvm::GlobalVariable *zf = createRegisterGlobal(module, "ZF", i8Type, 0, 1);
+
+  llvm::Function *failFunction = llvm::Function::Create(
+      voidType, llvm::GlobalValue::ExternalLinkage, "__stack_chk_fail",
+      module);
+  auto *fflushType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false);
+  llvm::Function *fflushUnlocked = llvm::Function::Create(
+      fflushType, llvm::GlobalValue::ExternalLinkage, "fflush_unlocked",
+      module);
+  llvm::Function *freeFunction = llvm::Function::Create(
+      fflushType, llvm::GlobalValue::ExternalLinkage, "free", module);
+  auto *printfType = llvm::FunctionType::get(
+      llvm::Type::getInt32Ty(context), {ptrType}, true);
+  llvm::Function *printfFunction = llvm::Function::Create(
+      printfType, llvm::GlobalValue::ExternalLinkage, "printf", module);
+  llvm::Function *unknownFunction = llvm::Function::Create(
+      fflushType, llvm::GlobalValue::ExternalLinkage, "unknown_ext_fn",
+      module);
+
+  struct TailCallFixture {
+    llvm::Function *Function = nullptr;
+    llvm::WeakTrackingVH PrologueSave;
+    llvm::WeakTrackingVH DiffStore;
+  };
+  auto build = [&](llvm::StringRef name, llvm::Function *externalCallee,
+                   llvm::FunctionType *externalType, bool overwriteRax) {
+    llvm::Function *function = llvm::Function::Create(
+        voidType, llvm::GlobalValue::ExternalLinkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::BasicBlock *check =
+        llvm::BasicBlock::Create(context, "check", function);
+    llvm::BasicBlock *success =
+        llvm::BasicBlock::Create(context, "success", function);
+    llvm::BasicBlock *failBlock =
+        llvm::BasicBlock::Create(context, "fail", function);
+
+    llvm::IRBuilder<> builder(entry);
+    auto *stack = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 64), nullptr, "notdec_stack.native");
+    llvm::Value *slot = builder.CreateInBoundsGEP(
+        i8Type, stack, llvm::ConstantInt::get(i64Type, 24),
+        "saved_canary_ptr");
+    llvm::LoadInst *prologueBase =
+        loadRegister(builder, fsOffset, "FS_OFFSET", "fs_base_save");
+    llvm::Value *prologuePointer = builder.CreateIntToPtr(
+        builder.CreateAdd(prologueBase, llvm::ConstantInt::get(i64Type, 40),
+                          "tls_canary_save_addr"),
+        ptrType, "tls_canary_save_ptr");
+    llvm::Value *prologueCanary =
+        builder.CreateLoad(i64Type, prologuePointer, "tls_canary_save");
+    llvm::StoreInst *prologueSave = builder.CreateStore(prologueCanary, slot);
+    builder.CreateBr(check);
+
+    builder.SetInsertPoint(check);
+    llvm::LoadInst *savedLoad = builder.CreateLoad(i64Type, slot, "saved_canary");
+    storeRegister(builder, rax, savedLoad, "RAX");
+    auto loadTlsCanary = [&](const char *baseName, const char *addressName,
+                             const char *pointerName, const char *canaryName) {
+      llvm::LoadInst *base =
+          loadRegister(builder, fsOffset, "FS_OFFSET", baseName);
+      llvm::Value *pointer = builder.CreateIntToPtr(
+          builder.CreateAdd(base, llvm::ConstantInt::get(i64Type, 40),
+                            addressName),
+          ptrType, pointerName);
+      return builder.CreateLoad(i64Type, pointer, canaryName);
+    };
+    llvm::LoadInst *subCanary =
+        loadTlsCanary("fs_base_sub", "tls_sub_addr", "tls_sub_ptr",
+                      "tls_canary_sub");
+    llvm::LoadInst *cfCanary =
+        loadTlsCanary("fs_base_cf", "tls_cf_addr", "tls_cf_ptr",
+                      "tls_canary_cf");
+    llvm::LoadInst *ofCanary =
+        loadTlsCanary("fs_base_of", "tls_of_addr", "tls_of_ptr",
+                      "tls_canary_of");
+    llvm::Value *diff = builder.CreateSub(savedLoad, subCanary, "canary_sub");
+    llvm::StoreInst *diffStore = storeRegister(builder, rax, diff, "RAX");
+    llvm::Value *zero64 = llvm::ConstantInt::get(i64Type, 0);
+    llvm::Value *one64 = llvm::ConstantInt::get(i64Type, 1);
+    llvm::Value *signFlag = builder.CreateSExt(
+        builder.CreateICmpSLT(diff, zero64, "sf_compare"), i8Type, "sf_value");
+    storeRegister(builder, sf, signFlag, "SF", 1);
+    llvm::Value *parityFlag = builder.CreateZExt(
+        builder.CreateICmpEQ(builder.CreateAnd(diff, one64, "parity_low"),
+                             zero64, "pf_compare"),
+        i8Type, "pf_value");
+    storeRegister(builder, pf, parityFlag, "PF", 1);
+    llvm::Value *zeroFlag = builder.CreateZExt(
+        builder.CreateICmpEQ(diff, zero64, "zf_compare"), i8Type, "zf_value");
+    storeRegister(builder, zf, zeroFlag, "ZF", 1);
+    llvm::Value *carry =
+        builder.CreateICmpULT(savedLoad, cfCanary, "cf_compare");
+    storeRegister(builder, cf, builder.CreateZExt(carry, i8Type, "cf_value"),
+                  "CF", 1);
+    llvm::Function *overflowDeclaration =
+        llvm::Intrinsic::getOrInsertDeclaration(
+            &module, llvm::Intrinsic::ssub_with_overflow, {i64Type});
+    llvm::CallInst *overflow = builder.CreateCall(
+        overflowDeclaration, {savedLoad, ofCanary}, "of_overflow");
+    llvm::Value *overflowBit =
+        builder.CreateExtractValue(overflow, 1, "of_bit");
+    storeRegister(builder, of,
+                  builder.CreateZExt(overflowBit, i8Type, "of_value"), "OF", 1);
+    llvm::Value *same =
+        builder.CreateICmpEQ(savedLoad, subCanary, "canary_same");
+    builder.CreateCondBr(same, success, failBlock);
+
+    builder.SetInsertPoint(success);
+    if (overwriteRax) {
+      storeRegister(builder, rax, llvm::ConstantInt::get(i64Type, 7), "RAX");
+    }
+    llvm::CallInst *tailCall = builder.CreateCall(
+        externalType, externalCallee,
+        {llvm::ConstantPointerNull::get(ptrType)});
+    tailCall->setTailCallKind(llvm::CallInst::TCK_Tail);
+    builder.CreateRetVoid();
+
+    builder.SetInsertPoint(failBlock);
+    builder.CreateCall(voidType, failFunction, {});
+    builder.CreateUnreachable();
+
+    TailCallFixture fixture;
+    fixture.Function = function;
+    fixture.PrologueSave = llvm::WeakTrackingVH(prologueSave);
+    fixture.DiffStore = llvm::WeakTrackingVH(diffStore);
+    return fixture;
+  };
+
+  TailCallFixture fflushCase =
+      build("tail_fflush_unlocked_case", fflushUnlocked, fflushType, true);
+  TailCallFixture freeCase =
+      build("tail_free_case", freeFunction, fflushType, false);
+  TailCallFixture printfCase =
+      build("tail_printf_case", printfFunction, printfType, false);
+  TailCallFixture unknownCase =
+      build("tail_unknown_case", unknownFunction, fflushType, false);
+
+  auto summary = notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  auto noFlagStores = [](llvm::Function *function) {
+    return !hasRegisterStore(*function, "CF") &&
+           !hasRegisterStore(*function, "OF") &&
+           !hasRegisterStore(*function, "SF") &&
+           !hasRegisterStore(*function, "PF") &&
+           !hasRegisterStore(*function, "ZF");
+  };
+  bool ok = expect(summary.CanaryChecksRemoved == 4,
+                   "tail-call external cases did not remove all checks");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(fflushCase.PrologueSave) ==
+          nullptr,
+      "fflush tail-call case kept the prologue canary save");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(fflushCase.DiffStore) ==
+                   nullptr,
+               "fflush tail-call case kept the RAX diff store");
+  ok &= expect(!hasRegisterLoad(*fflushCase.Function, "FS_OFFSET"),
+               "fflush tail-call case kept an FS_OFFSET load");
+  ok &= expect(countStoresTo(*fflushCase.Function, rax) == 1,
+               "fflush tail-call case lost the success RAX overwrite");
+  ok &= expect(noFlagStores(fflushCase.Function),
+               "fflush tail-call case kept a flag store");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(freeCase.PrologueSave) == nullptr,
+      "free tail-call case kept the prologue canary save");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(freeCase.DiffStore) ==
+                   nullptr,
+               "free tail-call case kept the RAX diff store");
+  ok &= expect(!hasRegisterLoad(*freeCase.Function, "FS_OFFSET"),
+               "free tail-call case kept an FS_OFFSET load");
+  ok &= expect(countStoresTo(*freeCase.Function, rax) == 0,
+               "free tail-call case kept a RAX store");
+  ok &= expect(noFlagStores(freeCase.Function),
+               "free tail-call case kept a flag store");
+  ok &= expect(llvm::dyn_cast_or_null<llvm::StoreInst>(printfCase.DiffStore) !=
+                   nullptr,
+               "printf vararg tail call erased the RAX diff store");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(printfCase.PrologueSave) !=
+          nullptr,
+      "printf vararg tail call erased the prologue canary save");
+  ok &= expect(hasRegisterLoad(*printfCase.Function, "FS_OFFSET"),
+               "printf vararg tail call lost its FS_OFFSET load");
+  ok &= expect(countStoresTo(*printfCase.Function, rax) == 2,
+               "printf vararg tail call changed the RAX stores");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(unknownCase.DiffStore) != nullptr,
+      "unknown external tail call erased the RAX diff store");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(unknownCase.PrologueSave) !=
+          nullptr,
+      "unknown external tail call erased the prologue canary save");
+  ok &= expect(hasRegisterLoad(*unknownCase.Function, "FS_OFFSET"),
+               "unknown external tail call lost its FS_OFFSET load");
+  ok &= expect(countStoresTo(*unknownCase.Function, rax) == 2,
+               "unknown external tail call changed the RAX stores");
+  return ok && verifyOk(
+                   module,
+                   "module failed verifier after tail-call external test");
+}
+
+// GCC -fstack-protector-strong 在无返回函数入口固定发射
+// `mov fs:0x28,%rax; mov %rax,slot; xor %eax,%eax`：动态局部数组使通用孤儿
+// 判断保守拒绝时，仅该严格模式可删序言保存与 scratch 写、保留 xor 清零。
+bool testGccPrologueZeroedOrphanCanaryCleanedDespiteDynamicLocalArray() {
+  llvm::LLVMContext context;
+  llvm::Module module("summary-ssa-gcc-orphan-canary", context);
+  attachTestAbi(module);
+  auto *i8Type = llvm::Type::getInt8Ty(context);
+  auto *i32Type = llvm::Type::getInt32Ty(context);
+  auto *i64Type = llvm::Type::getInt64Ty(context);
+  auto *ptrType = llvm::PointerType::get(context, 0);
+  llvm::GlobalVariable *fsOffset = createRegisterGlobal(module, "FS_OFFSET");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  auto *sink = new llvm::GlobalVariable(
+      module, i64Type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "gcc_orphan_sink");
+  auto *escapeType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrType}, false);
+  llvm::Function *escapeSink = llvm::Function::Create(
+      escapeType, llvm::GlobalValue::ExternalLinkage,
+      "gcc_orphan_escape_sink", module);
+  llvm::Function *partialWrite =
+      notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+          module, rax->getType(), i32Type, 64, 32);
+  auto *functionType = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(context), {i64Type}, false);
+
+  enum class GccVariant {
+    Positive,
+    MissingZeroClear,
+    NonZeroClear,
+    SecondTlsLoad,
+    DirectSlotLoad,
+    PtrToIntSlot,
+  };
+  struct GccFixture {
+    llvm::Function *Function = nullptr;
+    llvm::WeakTrackingVH PrologueSave;
+    llvm::WeakTrackingVH ScratchStore;
+    llvm::WeakTrackingVH ZeroClearStore;
+    llvm::WeakTrackingVH DynamicLoad;
+  };
+  auto build = [&](llvm::StringRef name, GccVariant variant) {
+    llvm::Function *function = llvm::Function::Create(
+        functionType, llvm::GlobalValue::ExternalLinkage, name, module);
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", function);
+    llvm::IRBuilder<> builder(entry);
+    llvm::AllocaInst *frame = builder.CreateAlloca(
+        llvm::ArrayType::get(i8Type, 384), nullptr, "notdec_stack.native");
+    auto loadTlsCanary = [&](const char *baseName, const char *addrName,
+                             const char *ptrName, const char *canaryName) {
+      llvm::LoadInst *base =
+          loadRegister(builder, fsOffset, "FS_OFFSET", baseName);
+      llvm::Value *pointer = builder.CreateIntToPtr(
+          builder.CreateAdd(base, llvm::ConstantInt::get(i64Type, 40),
+                            addrName),
+          ptrType, ptrName);
+      return builder.CreateLoad(i64Type, pointer, canaryName);
+    };
+    llvm::LoadInst *canary =
+        loadTlsCanary("tls.base", "tls.canary.addr", "tls.canary.ptr",
+                      "tls.canary");
+    llvm::StoreInst *scratchStore =
+        storeRegister(builder, rax, canary, "RAX");
+    llvm::Value *slot =
+        builder.CreateConstGEP1_64(i8Type, frame, 136, "canary.slot.ptr");
+    llvm::StoreInst *prologueSave = builder.CreateStore(canary, slot);
+    builder.CreateCall(partialWrite,
+                       {rax, llvm::ConstantInt::get(i32Type, 0),
+                        llvm::ConstantInt::get(i64Type, 0)});
+    llvm::StoreInst *zeroClearStore = nullptr;
+    if (variant != GccVariant::MissingZeroClear) {
+      uint64_t clearValue = variant == GccVariant::NonZeroClear ? 1 : 0;
+      zeroClearStore = storeRegister(
+          builder, rax, llvm::ConstantInt::get(i64Type, clearValue), "RAX");
+    }
+    llvm::Value *dynamicOffset = builder.CreateAdd(
+        function->getArg(0), llvm::ConstantInt::get(i64Type, 64),
+        "dynamic.offset");
+    llvm::Value *dynamicPtr =
+        builder.CreateGEP(i8Type, frame, dynamicOffset, "dynamic.ptr");
+    llvm::LoadInst *dynamicLoad =
+        builder.CreateLoad(i64Type, dynamicPtr, "dynamic.load");
+    builder.CreateStore(dynamicLoad, sink);
+    builder.CreateCall(escapeType, escapeSink, {dynamicPtr});
+    if (variant == GccVariant::SecondTlsLoad) {
+      llvm::LoadInst *secondCanary =
+          loadTlsCanary("tls2.base", "tls2.canary.addr", "tls2.canary.ptr",
+                        "tls2.canary");
+      builder.CreateStore(secondCanary, sink);
+    }
+    if (variant == GccVariant::DirectSlotLoad) {
+      llvm::LoadInst *slotLoad =
+          builder.CreateLoad(i64Type, slot, "canary.slot.load");
+      builder.CreateStore(slotLoad, sink);
+    }
+    if (variant == GccVariant::PtrToIntSlot) {
+      llvm::Value *address =
+          builder.CreatePtrToInt(slot, i64Type, "canary.slot.addr");
+      builder.CreateStore(address, sink);
+    }
+    builder.CreateRetVoid();
+
+    GccFixture fixture;
+    fixture.Function = function;
+    fixture.PrologueSave = llvm::WeakTrackingVH(prologueSave);
+    fixture.ScratchStore = llvm::WeakTrackingVH(scratchStore);
+    fixture.ZeroClearStore = llvm::WeakTrackingVH(zeroClearStore);
+    fixture.DynamicLoad = llvm::WeakTrackingVH(dynamicLoad);
+    return fixture;
+  };
+
+  GccFixture positive = build("gcc_orphan_positive", GccVariant::Positive);
+  GccFixture missingZero =
+      build("gcc_orphan_missing_zero", GccVariant::MissingZeroClear);
+  GccFixture nonzero =
+      build("gcc_orphan_nonzero_clear", GccVariant::NonZeroClear);
+  GccFixture secondLoad =
+      build("gcc_orphan_second_load", GccVariant::SecondTlsLoad);
+  GccFixture directLoad =
+      build("gcc_orphan_direct_load", GccVariant::DirectSlotLoad);
+  GccFixture ptrToIntCase =
+      build("gcc_orphan_ptrtoint", GccVariant::PtrToIntSlot);
+
+  notdec::bin2llvm::runNativeStackCanaryCleanup(module);
+  if (::getenv("NOTDEC_DEBUG_INTERFACE") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  auto kept = [](const GccFixture &fixture, const char *prologueMessage,
+                 const char *scratchMessage, const char *loadMessage) {
+    bool ok = expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.PrologueSave) !=
+            nullptr,
+        prologueMessage);
+    ok &= expect(
+        llvm::dyn_cast_or_null<llvm::StoreInst>(fixture.ScratchStore) !=
+            nullptr,
+        scratchMessage);
+    ok &= expect(hasRegisterLoad(*fixture.Function, "FS_OFFSET"), loadMessage);
+    return ok;
+  };
+  bool ok = expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(positive.PrologueSave) == nullptr,
+      "GCC zeroed orphan kept the prologue canary save");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(positive.ScratchStore) == nullptr,
+      "GCC zeroed orphan kept the scratch register store");
+  ok &= expect(!hasRegisterLoad(*positive.Function, "FS_OFFSET"),
+               "GCC zeroed orphan kept its FS_OFFSET load");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(positive.ZeroClearStore) !=
+          nullptr,
+      "GCC zeroed orphan erased the xor zero-clear store");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::LoadInst>(positive.DynamicLoad) != nullptr,
+      "GCC zeroed orphan erased the dynamic array load");
+  ok &= expect(hasCallTo(*positive.Function, "gcc_orphan_escape_sink"),
+               "GCC zeroed orphan erased the dynamic escape call");
+  ok &= kept(missingZero, "missing xor clear erased the prologue canary save",
+             "missing xor clear erased the scratch register store",
+             "missing xor clear lost its FS_OFFSET load");
+  ok &= kept(nonzero, "non-zero clear erased the prologue canary save",
+             "non-zero clear erased the scratch register store",
+             "non-zero clear lost its FS_OFFSET load");
+  ok &= expect(
+      llvm::dyn_cast_or_null<llvm::StoreInst>(nonzero.ZeroClearStore) !=
+          nullptr,
+      "non-zero clear lost its clear store");
+  ok &= kept(secondLoad, "second TLS load erased the prologue canary save",
+             "second TLS load erased the scratch register store",
+             "second TLS load lost its FS_OFFSET load");
+  ok &= kept(directLoad, "direct slot load erased the prologue canary save",
+             "direct slot load erased the scratch register store",
+             "direct slot load lost its FS_OFFSET load");
+  ok &= kept(ptrToIntCase, "slot ptrtoint erased the prologue canary save",
+             "slot ptrtoint erased the scratch register store",
+             "slot ptrtoint lost its FS_OFFSET load");
+  return ok && verifyOk(module,
+                        "module failed verifier after GCC orphan canary test");
+}
+
 } // namespace
 
 int main() {
@@ -3702,5 +4105,7 @@ int main() {
   ok &= testStackCanaryFailBlockWithX87PopIsRemoved();
   ok &= testPhiLoadOfNonOverlappingFrameSlotAllowsOrphanCanaryCleanup();
   ok &= testStackAddressAnalysisHandlesLoopAndConflictingJoin();
+  ok &= testStackCanaryTailCallExternalClobbersFlagsAndScratchRegister();
+  ok &= testGccPrologueZeroedOrphanCanaryCleanedDespiteDynamicLocalArray();
   return ok ? 0 : 1;
 }

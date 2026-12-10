@@ -3,6 +3,7 @@
 #include "core/NotDecMetadata.h"
 
 #include "notdec-bin2llvm/abi/NativeAbi.h"
+#include "notdec-bin2llvm/abi/NativeExternalPrototype.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialRead.h"
 #include "notdec-bin2llvm/intrinsics/NativeRegisterPartialWrite.h"
 
@@ -1495,13 +1496,65 @@ bool isFlagRegisterName(llvm::StringRef name) {
          name == "ZF" || name == "AF";
 }
 
+// A direct call to an external declaration following the module ABI neither
+// reads nor preserves some registers: flag registers are killed by any such
+// call, and a known non-vararg default-ABI prototype kills a register that is
+// not an ABI input but is marked KilledByCall.  Everything else (indirect
+// calls, defined callees, unknown prototypes, varargs such as printf reading
+// AL/RAX, and ABI inputs such as RDI) stays conservative.
+bool externalCallKillsRegisterWithoutReading(const llvm::CallBase &call,
+                                             const llvm::GlobalVariable &regGlobal,
+                                             const NativeAbiSpec *abi) {
+  llvm::Function *callee = call.getCalledFunction();
+  if (callee == nullptr || !callee->isDeclaration()) {
+    return false;
+  }
+  llvm::StringRef calleeName = callee->getName();
+  if (calleeName == "__stack_chk_fail" ||
+      calleeName == "__stack_chk_fail_local") {
+    return false;
+  }
+  std::string regNameStorage = registerName(regGlobal);
+  llvm::StringRef regName(regNameStorage);
+  if (regName.empty()) {
+    return false;
+  }
+  if (isFlagRegisterName(regName)) {
+    return true;
+  }
+  if (abi == nullptr) {
+    return false;
+  }
+  const NativeExternalPrototype *proto = lookupNativeExternalPrototype(
+      defaultNativeExternalPrototypes(), callee->getName());
+  if (proto == nullptr || proto->VarArg || !proto->ParamSlots.empty() ||
+      !proto->CallingConvention.empty()) {
+    return false;
+  }
+  for (const NativeAbiParamEntry &input : abi->Inputs) {
+    if (input.Storage.Kind == NativeAbiStorageKind::Register &&
+        input.Storage.Name == regName) {
+      return false;
+    }
+  }
+  for (const NativeAbiEffect &effect : abi->Effects) {
+    if (effect.Kind == NativeAbiEffectKind::KilledByCall &&
+        effect.Storage.Kind == NativeAbiStorageKind::Register &&
+        effect.Storage.Name == regName) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // The canary diff is written back to a scratch register (usually RAX) purely as
 // a side effect of setting flags.  It is only safe to erase that write when the
 // register is neither read nor passed to an analyzable call on any path that
 // leaves the check block.  Bounded BFS keeps this conservative on unusual CFGs.
 bool registerStoreIsDeadAfterCheck(llvm::StoreInst &store,
                                    llvm::GlobalVariable &regGlobal,
-                                   llvm::BasicBlock &successBlock) {
+                                   llvm::BasicBlock &successBlock,
+                                   const NativeAbiSpec *abi) {
   llvm::BasicBlock *checkBlock = store.getParent();
   if (checkBlock == nullptr) {
     return false;
@@ -1515,6 +1568,9 @@ bool registerStoreIsDeadAfterCheck(llvm::StoreInst &store,
     }
     if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
       if (!isIgnorableHelperCall(*call)) {
+        if (externalCallKillsRegisterWithoutReading(*call, regGlobal, abi)) {
+          return true;
+        }
         return false;
       }
     }
@@ -1546,6 +1602,11 @@ bool registerStoreIsDeadAfterCheck(llvm::StoreInst &store,
       }
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
         if (!isIgnorableHelperCall(*call)) {
+          if (externalCallKillsRegisterWithoutReading(*call, regGlobal,
+                                                     abi)) {
+            overwritten = true;
+            break;
+          }
           return false;
         }
       }
@@ -1686,6 +1747,7 @@ bool valueDerivesOnlyFromDiff(
 bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
                                  llvm::BasicBlock &fail,
                                  llvm::StringRef stackPointerRegister,
+                                 const NativeAbiSpec *abi,
                                  NativeStackCanaryCleanupSummary &summary) {
   if (!branch.isConditional()) {
     return false;
@@ -1831,7 +1893,8 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
       llvm::GlobalVariable *registerGlobal =
           registerGlobalFromPointer(store->getPointerOperand());
       if (registerGlobal == nullptr ||
-          !registerStoreIsDeadAfterCheck(*store, *registerGlobal, *success)) {
+          !registerStoreIsDeadAfterCheck(*store, *registerGlobal, *success,
+                                         abi)) {
         continue;
       }
       if (llvm::StoreInst *previous = findPrecedingSavedRegisterStore(
@@ -1858,7 +1921,8 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
                                   *checkBlock, visiting)) {
       continue;
     }
-    if (!registerStoreIsDeadAfterCheck(*store, *registerGlobal, *success)) {
+    if (!registerStoreIsDeadAfterCheck(*store, *registerGlobal, *success,
+                                       abi)) {
       continue;
     }
     flagStoresToErase.emplace_back(store);
@@ -1930,6 +1994,7 @@ bool eraseStackCanaryPredecessor(llvm::BranchInst &branch,
 
 void eraseStackCanaryChecks(llvm::Function &function,
                             llvm::StringRef stackPointerRegister,
+                            const NativeAbiSpec *abi,
                             NativeStackCanaryCleanupSummary &summary,
                             std::set<llvm::Function *> &failOnlyFunctions) {
   std::set<llvm::Function *> visitingFailSinks;
@@ -1958,7 +2023,7 @@ void eraseStackCanaryChecks(llvm::Function &function,
       }
       for (llvm::BranchInst *branch : predecessors) {
         if (eraseStackCanaryPredecessor(*branch, block, stackPointerRegister,
-                                        summary)) {
+                                        abi, summary)) {
           changed = true;
           break;
         }
@@ -2366,6 +2431,269 @@ bool orphanCanaryStoreIsSafe(llvm::StoreInst &store, llvm::AllocaInst &frame,
   return true;
 }
 
+bool functionCallsStackCheckFail(const llvm::Function &function) {
+  for (const llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (call == nullptr) {
+      continue;
+    }
+    llvm::Function *callee = call->getCalledFunction();
+    if (callee != nullptr &&
+        (callee->getName() == "__stack_chk_fail" ||
+         callee->getName() == "__stack_chk_fail_local")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool pointerHasDirectOverlapWithFrameSlot(
+    llvm::Value *value, llvm::AllocaInst &frame, int64_t slotOffset,
+    uint64_t slotSize, uint64_t accessSize, const llvm::DataLayout &layout,
+    llvm::SmallPtrSetImpl<llvm::Value *> &visited) {
+  if (value == nullptr) {
+    return false;
+  }
+  value = value->stripPointerCasts();
+  if (!visited.insert(value).second) {
+    return false;
+  }
+  if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+          nativeFrameConstantOffset(value, layout)) {
+    if (slot->first != &frame) {
+      return false;
+    }
+    return slotOffset < slot->second + static_cast<int64_t>(accessSize) &&
+           slot->second < slotOffset + static_cast<int64_t>(slotSize);
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+    if (phi->getNumIncomingValues() == 0) {
+      return true;
+    }
+    for (llvm::Value *incoming : phi->incoming_values()) {
+      if (pointerHasDirectOverlapWithFrameSlot(incoming, frame, slotOffset,
+                                               slotSize, accessSize, layout,
+                                               visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    return pointerHasDirectOverlapWithFrameSlot(select->getTrueValue(), frame,
+                                                slotOffset, slotSize, accessSize,
+                                                layout, visited) ||
+           pointerHasDirectOverlapWithFrameSlot(select->getFalseValue(), frame,
+                                                slotOffset, slotSize, accessSize,
+                                                layout, visited);
+  }
+  return false;
+}
+
+bool orphanCanarySlotHasDirectUseOrEscape(llvm::Function &function,
+                                          llvm::AllocaInst &frame,
+                                          int64_t offset, uint64_t size) {
+  const llvm::DataLayout &layout = function.getParent()->getDataLayout();
+  auto slotContainsAddress = [&](int64_t addressOffset) {
+    return addressOffset >= offset &&
+           addressOffset < offset + static_cast<int64_t>(size);
+  };
+  auto directSlot = [&](llvm::Value *value)
+      -> std::optional<std::pair<llvm::AllocaInst *, int64_t>> {
+    if (value == nullptr) {
+      return std::nullopt;
+    }
+    if (value->getType()->isPointerTy()) {
+      return nativeFrameConstantOffset(value, layout);
+    }
+    if (value->getType()->isIntegerTy()) {
+      return nativeFrameIntegerConstantOffset(value, layout);
+    }
+    return std::nullopt;
+  };
+  for (llvm::BasicBlock &block : function) {
+    for (llvm::Instruction &inst : block) {
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        if (load->use_empty()) {
+          continue;
+        }
+        uint64_t loadSize =
+            layout.getTypeStoreSize(load->getType()).getFixedValue();
+        llvm::SmallPtrSet<llvm::Value *, 16> seen;
+        if (pointerHasDirectOverlapWithFrameSlot(load->getPointerOperand(),
+                                                 frame, offset, size, loadSize,
+                                                 layout, seen)) {
+          return true;
+        }
+        continue;
+      }
+      if (auto *toInt = llvm::dyn_cast<llvm::PtrToIntInst>(&inst)) {
+        if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+                nativeFrameConstantOffset(toInt->getPointerOperand(), layout)) {
+          if (slot->first == &frame && slotContainsAddress(slot->second)) {
+            return true;
+          }
+        }
+        continue;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (call->getCalledFunction() != nullptr &&
+            call->getCalledFunction()->getName() ==
+                "notdec.register.native_frame.keep") {
+          continue;
+        }
+        for (llvm::Value *arg : call->args()) {
+          if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+                  directSlot(arg)) {
+            if (slot->first == &frame && slotContainsAddress(slot->second)) {
+              return true;
+            }
+          }
+        }
+        continue;
+      }
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (store->getValueOperand()->getType()->isPointerTy()) {
+          if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+                  nativeFrameConstantOffset(store->getValueOperand(), layout)) {
+            if (slot->first == &frame && slotContainsAddress(slot->second)) {
+              return true;
+            }
+          }
+        }
+        continue;
+      }
+      if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+        if (ret->getReturnValue() != nullptr &&
+            ret->getReturnValue()->getType()->isPointerTy()) {
+          if (std::optional<std::pair<llvm::AllocaInst *, int64_t>> slot =
+                  nativeFrameConstantOffset(ret->getReturnValue(), layout)) {
+            if (slot->first == &frame && slotContainsAddress(slot->second)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+llvm::StoreInst *matchGccOrphanPrologueCanaryStore(
+    llvm::StoreInst &store, llvm::LoadInst &tlsLoad,
+    llvm::AllocaInst &frame, int64_t slotOffset, uint64_t size,
+    llvm::StringRef stackPointerRegister,
+    unsigned confirmedCanaryLoadCount) {
+  if (confirmedCanaryLoadCount != 1) {
+    return nullptr;
+  }
+  llvm::Function *function = store.getFunction();
+  if (function == nullptr) {
+    return nullptr;
+  }
+  if (store.getParent() != &function->getEntryBlock()) {
+    return nullptr;
+  }
+  if (functionCallsStackCheckFail(*function)) {
+    return nullptr;
+  }
+  unsigned userCount = 0;
+  llvm::StoreInst *scratchRegStore = nullptr;
+  for (llvm::User *user : tlsLoad.users()) {
+    ++userCount;
+    if (user == &store) {
+      continue;
+    }
+    auto *candidate = llvm::dyn_cast<llvm::StoreInst>(user);
+    if (candidate == nullptr || scratchRegStore != nullptr) {
+      return nullptr;
+    }
+    scratchRegStore = candidate;
+  }
+  if (userCount != 2 || scratchRegStore == nullptr) {
+    return nullptr;
+  }
+  if (scratchRegStore->isVolatile() || scratchRegStore->isAtomic()) {
+    return nullptr;
+  }
+  if (scratchRegStore->getParent() != &function->getEntryBlock()) {
+    return nullptr;
+  }
+  if (scratchRegStore->getValueOperand() != &tlsLoad) {
+    return nullptr;
+  }
+  llvm::GlobalVariable *regGlobal =
+      registerGlobalFromPointer(scratchRegStore->getPointerOperand());
+  if (regGlobal == nullptr) {
+    return nullptr;
+  }
+  std::string regNameStorage = registerName(*regGlobal);
+  llvm::StringRef regName(regNameStorage);
+  if (regName.empty() || isFlagRegisterName(regName)) {
+    return nullptr;
+  }
+  if (!stackPointerRegister.empty() && regName == stackPointerRegister) {
+    return nullptr;
+  }
+  if (!storeOverwritesRegisterGlobal(*scratchRegStore, *regGlobal)) {
+    return nullptr;
+  }
+
+  llvm::BasicBlock *entryBlock = &function->getEntryBlock();
+  bool foundZeroClear = false;
+  unsigned scanned = 0;
+  for (auto it = std::next(scratchRegStore->getIterator());
+       it != entryBlock->end() && scanned < 16; ++it) {
+    ++scanned;
+    llvm::Instruction &inst = *it;
+    if (&inst == &store) {
+      continue;
+    }
+    if (instructionReadsRegisterGlobal(inst, *regGlobal)) {
+      return nullptr;
+    }
+    if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+      if (std::optional<NativeRegisterPartialWriteInfo> write =
+              parseNativeRegisterPartialWrite(*call)) {
+        if (write->Global == regGlobal) {
+          auto *value = llvm::dyn_cast_or_null<llvm::ConstantInt>(write->Value);
+          if (value == nullptr || !value->isZero()) {
+            return nullptr;
+          }
+        }
+      } else if (!isIgnorableHelperCall(*call)) {
+        return nullptr;
+      }
+      continue;
+    }
+    if (auto *laterStore = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (storeOverwritesRegisterGlobal(*laterStore, *regGlobal)) {
+        auto *value =
+            llvm::dyn_cast<llvm::ConstantInt>(laterStore->getValueOperand());
+        if (value != nullptr && value->isZero()) {
+          foundZeroClear = true;
+          break;
+        }
+        return nullptr;
+      }
+      if (laterStore->getPointerOperand()->stripPointerCasts() == regGlobal) {
+        return nullptr;
+      }
+      continue;
+    }
+    if (inst.isTerminator()) {
+      return nullptr;
+    }
+  }
+  if (!foundZeroClear) {
+    return nullptr;
+  }
+  if (orphanCanarySlotHasDirectUseOrEscape(*function, frame, slotOffset, size)) {
+    return nullptr;
+  }
+  return scratchRegStore;
+}
+
 bool isTlsCanaryBaseLoad(const llvm::LoadInst &load) {
   for (const TlsCanarySpec &spec : TlsCanarySpecs) {
     if (loadReadsRegister(load, spec.BaseRegister)) {
@@ -2454,18 +2782,34 @@ void collectTlsCanaryStoreUsers(
 // 保存和它的 TLS load 都是孤儿，可安全删除；仍被读取或经 ptrtoint/调用
 // 取址的槽保持原样。
 void eraseOrphanPrologueCanaryStores(
-    llvm::Function &function, NativeStackCanaryCleanupSummary &summary) {
+    llvm::Function &function, llvm::StringRef stackPointerRegister,
+    NativeStackCanaryCleanupSummary &summary) {
   (void)summary;
   const llvm::DataLayout &layout = function.getParent()->getDataLayout();
   llvm::SmallVector<llvm::LoadInst *, 4> tlsLoads;
   collectTlsCanaryLoads(function, tlsLoads);
+  llvm::SmallVector<bool, 4> confirmedTlsCanaries;
+  confirmedTlsCanaries.reserve(tlsLoads.size());
+  unsigned confirmedCanaryLoadCount = 0;
   for (llvm::LoadInst *tlsLoad : tlsLoads) {
-    if (tlsLoad->getParent() == nullptr) {
+    bool confirmed = tlsLoad != nullptr &&
+                     tlsLoad->getParent() != nullptr &&
+                     findTlsCanaryAddress(*tlsLoad).has_value();
+    confirmedTlsCanaries.push_back(confirmed);
+    if (confirmed) {
+      ++confirmedCanaryLoadCount;
+    }
+  }
+  for (size_t tlsLoadIndex = 0; tlsLoadIndex < tlsLoads.size();
+       ++tlsLoadIndex) {
+    llvm::LoadInst *tlsLoad = tlsLoads[tlsLoadIndex];
+    if (tlsLoad == nullptr || tlsLoad->getParent() == nullptr ||
+        !confirmedTlsCanaries[tlsLoadIndex]) {
       continue;
     }
     llvm::SmallVector<llvm::StoreInst *, 4> stores;
     collectTlsCanaryStoreUsers(*tlsLoad, stores);
-    std::optional<bool> confirmedTlsCanary;
+    llvm::SmallVector<llvm::WeakTrackingVH, 4> storesToErase;
     bool erasedStore = false;
     for (llvm::StoreInst *store : stores) {
       if (store->getParent() == nullptr || store->isVolatile() ||
@@ -2482,17 +2826,24 @@ void eraseOrphanPrologueCanaryStores(
       if (size != 4 && size != 8) {
         continue;
       }
-      if (!confirmedTlsCanary) {
-        confirmedTlsCanary = findTlsCanaryAddress(*tlsLoad).has_value();
-      }
-      if (!confirmedTlsCanary.value_or(false)) {
+      if (orphanCanaryStoreIsSafe(*store, *slot->first, slot->second, size)) {
+        storesToErase.emplace_back(store);
+        erasedStore = true;
         continue;
       }
-      if (!orphanCanaryStoreIsSafe(*store, *slot->first, slot->second, size)) {
-        continue;
+      if (llvm::StoreInst *scratchRegStore = matchGccOrphanPrologueCanaryStore(
+              *store, *tlsLoad, *slot->first, slot->second, size,
+              stackPointerRegister, confirmedCanaryLoadCount)) {
+        storesToErase.emplace_back(store);
+        storesToErase.emplace_back(scratchRegStore);
+        erasedStore = true;
       }
-      store->eraseFromParent();
-      erasedStore = true;
+    }
+    for (llvm::WeakTrackingVH &handle : storesToErase) {
+      if (auto *storeToErase =
+              llvm::dyn_cast_or_null<llvm::StoreInst>(handle)) {
+        storeToErase->eraseFromParent();
+      }
     }
     if (erasedStore) {
       eraseDeadLoadAndPointer(*tlsLoad);
@@ -2507,18 +2858,20 @@ runNativeStackCanaryCleanup(llvm::Module &module,
                             const NativeStackCanaryCleanupOptions &options) {
   NativeStackCanaryCleanupSummary summary;
   std::string stackPointerRegister;
-  if (std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(module)) {
+  std::optional<NativeAbiSpec> abi = readNativeAbiMetadata(module);
+  if (abi) {
     stackPointerRegister = abi->StackPointerRegister;
   }
+  const NativeAbiSpec *abiPtr = abi ? &*abi : nullptr;
   std::set<llvm::Function *> failOnlyFunctions;
   for (llvm::Function &function : module) {
     if (function.isDeclaration()) {
       continue;
     }
     ++summary.FunctionsSeen;
-    eraseStackCanaryChecks(function, stackPointerRegister, summary,
+    eraseStackCanaryChecks(function, stackPointerRegister, abiPtr, summary,
                            failOnlyFunctions);
-    eraseOrphanPrologueCanaryStores(function, summary);
+    eraseOrphanPrologueCanaryStores(function, stackPointerRegister, summary);
   }
   eraseDeadFailOnlyFunctions(failOnlyFunctions, summary);
   if (options.PrintSummary) {
