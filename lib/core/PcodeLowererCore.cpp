@@ -66,7 +66,7 @@ bool PcodeLowerer::lower(const PcodeProgram &program, std::string &errorMessage)
       // blocks still belong to the same native block, so unique temporaries
       // computed before the split must remain visible.
       if (!isInternalPcodeBlock(blockIndex)) {
-        Values.clear();
+        clearCachedValues();
         PicBaseByVarnode.clear();
       }
       llvm::BasicBlock *nativeFallback = usesNativeCfg() ? nullptr
@@ -458,11 +458,8 @@ void PcodeLowerer::narrowMaskedRegisterReads() {
         // 宽用还挂着这个整寄存器读：留着它，缓存也不动。
         continue;
       }
-      for (auto &pair : Values) {
-        if (pair.second == value) {
-          pair.second = extended; // 缓存里指向旧读的条目换成新值，避免悬空
-        }
-      }
+      // 缓存里指向旧读的条目换成新值，避免悬空（Values 与 UniqueRanges 同步）。
+      replaceCachedValue(value, extended);
       readInst->eraseFromParent();
     }
     RegisterReads.clear();

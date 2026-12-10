@@ -64,6 +64,8 @@ namespace notdec::bin2llvm {
     Compare,
     // fxch %st(i): swap ST0 and st(i).
     Fxch,
+    // fcmovcc %st(0), %st(i): conditional move st(i) into ST0.
+    CondMove,
   };
 
   struct X87WindowSpec {
@@ -119,6 +121,10 @@ namespace notdec::bin2llvm {
     enum class UnaryKind { Sqrt, Abs, Chs } Unary = UnaryKind::Sqrt;
     // fcomip/fucomip/fstp: pop after the operation.
     bool Pops = false;
+    // fcmovcc condition (CondMove only), naming the EFLAGS condition the
+    // move tests: B/E/BE/U test CF/ZF/PF positively, NB/NE/NBE/NU negate.
+    enum class CondMoveKind { B, E, BE, U, NB, NE, NBE, NU } CondMove =
+        CondMoveKind::B;
   };
 
   struct X86CallStackSpec {
@@ -323,6 +329,9 @@ public:
 
   bool lowerX87Fxch(const X87WindowSpec &spec, std::string &errorMessage);
 
+  bool lowerX87CondMove(const X87WindowSpec &spec,
+                        std::string &errorMessage);
+
   std::optional<int> x87BlockDepthDelta(size_t blockIndex) const;
 
   bool computeX87BlockDepths(const PcodeProgram &program,
@@ -470,6 +479,14 @@ public:
   llvm::Value *visibleCachedValue(const VarnodeView &varnode,
                                   llvm::Value *value);
 
+  void cacheValue(const VarnodeView &varnode, llvm::Value *value);
+
+  llvm::Value *lookupCachedValue(const VarnodeView &varnode);
+
+  void clearCachedValues();
+
+  void replaceCachedValue(llvm::Value *oldValue, llvm::Value *newValue);
+
   bool instructionDefBlockIsDirectPred(llvm::Instruction &instruction,
                                        llvm::BasicBlock &block);
 
@@ -570,6 +587,15 @@ private:
   llvm::IRBuilder<> &Builder;
   const PcodeLoweringConfig &Config;
   std::unordered_map<std::string, llvm::Value *> Values;
+  // unique-space ranges cached in Values, so a later read of a sub-slice of a
+  // cached unique temporary can be extracted from the whole value, and a
+  // write overlapping a cached range invalidates the stale entry.
+  struct UniqueCachedRange {
+    uint64_t Offset = 0;
+    uint32_t Size = 0;
+    llvm::Value *Value = nullptr;
+  };
+  std::vector<UniqueCachedRange> UniqueRanges;
   std::map<std::pair<std::string, llvm::BasicBlock *>, llvm::Value *>
       NonDominatingReadValues;
   // 同一段 p-code 里同一寄存器位段只发射一次读。SLEIGH 的比较类指令经常把同一个

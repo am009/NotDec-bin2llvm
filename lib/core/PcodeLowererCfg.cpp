@@ -130,6 +130,14 @@ bool PcodeLowerer::buildBasicBlocks(const PcodeProgram &program,
         return false;
       }
       for (size_t index = 0; index < program.Ops.size(); ++index) {
+        // x87 window instructions are lowered as a unit (their internal
+        // CBRANCH edges, e.g. FCMOVcc, are group-private), so terminators
+        // inside a window group must not split the native block.
+        if (auto x87It = X87Groups.find(index);
+            x87It != X87Groups.end()) {
+          index = x87It->second.End - 1;
+          continue;
+        }
         const PcodeOpView &op = program.Ops[index];
         if (!isTerminator(op.Opcode)) {
           continue;
@@ -169,6 +177,11 @@ bool PcodeLowerer::buildBasicBlocks(const PcodeProgram &program,
     if (!usesNativeCfg()) {
       starts.insert(0);
       for (size_t index = 0; index < program.Ops.size(); ++index) {
+        if (auto x87It = X87Groups.find(index);
+            x87It != X87Groups.end()) {
+          index = x87It->second.End - 1;
+          continue;
+        }
         const PcodeOpView &op = program.Ops[index];
         if (op.Opcode == PcodeOpcode::Branch ||
             op.Opcode == PcodeOpcode::BranchInd ||

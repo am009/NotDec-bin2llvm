@@ -3983,6 +3983,475 @@ bool testX87FabsChsFoldsToDirectUnary() {
                 "module failed verifier after x87 fabs/fchs window unary");
 }
 
+// --- unique 子切片读 / x87 FCMOVcc 回归测试的公共小工具 ---
+
+bool functionCallsNamed(llvm::Function *function, const std::string &name,
+                        bool prefix) {
+  if (function == nullptr) {
+    return false;
+  }
+  for (llvm::BasicBlock &block : *function) {
+    for (llvm::Instruction &instruction : block.instructionsWithoutDebug()) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (call == nullptr) {
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee == nullptr) {
+        continue;
+      }
+      if (prefix ? callee->getName().starts_with(name)
+                 : callee->getName() == name) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool functionCallsUnknown(llvm::Function *function) {
+  return functionCallsNamed(function, "notdec.unknown", true);
+}
+
+bool functionPeeksX87Slot(llvm::Function *function, uint64_t slot) {
+  if (function == nullptr) {
+    return false;
+  }
+  for (llvm::BasicBlock &block : *function) {
+    for (llvm::Instruction &instruction : block.instructionsWithoutDebug()) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (call == nullptr || call->arg_size() != 1) {
+        continue;
+      }
+      llvm::Function *callee = call->getCalledFunction();
+      if (callee == nullptr || callee->getName() != "notdec.x87.peek") {
+        continue;
+      }
+      if (auto *constant =
+              llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0))) {
+        if (constant->getZExtValue() == slot) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+unsigned countSelects(llvm::Function *function) {
+  unsigned selects = 0;
+  if (function == nullptr) {
+    return selects;
+  }
+  for (llvm::BasicBlock &block : *function) {
+    for (llvm::Instruction &instruction : block.instructionsWithoutDebug()) {
+      selects += llvm::isa<llvm::SelectInst>(&instruction) ? 1 : 0;
+    }
+  }
+  return selects;
+}
+
+notdec::bin2llvm::PcodeOpView uniqueSliceCopyOp(
+    uint64_t address, uint64_t outputOffset, uint32_t outputSize,
+    uint64_t inputOffset, uint32_t inputSize) {
+  notdec::bin2llvm::PcodeOpView op;
+  op.Address = address;
+  op.InstructionSize = 1;
+  op.Opcode = notdec::bin2llvm::PcodeOpcode::Copy;
+  op.OpcodeName = "COPY";
+  op.Output = uniqueVarnode(outputOffset, outputSize);
+  op.Inputs.push_back(uniqueVarnode(inputOffset, inputSize));
+  return op;
+}
+
+void addX87FlagRegisters(notdec::bin2llvm::PcodeProgram &program) {
+  program.Registers.push_back({"register", 0x200, 1, "CF"});
+  program.Registers.push_back({"register", 0x202, 1, "PF"});
+  program.Registers.push_back({"register", 0x206, 1, "ZF"});
+}
+
+// 模拟 Ghidra 的 FCMOVcc p-code 形状：指令内 CBRANCH 守卫下的
+// ST0 = COPY st(i)，全部 op 同地址、带助记符。
+void addX87FcmovOps(notdec::bin2llvm::PcodeProgram &program, uint64_t address,
+                    const std::string &mnemonic, uint32_t slotIndex,
+                    bool withInternalCbranch, uint64_t internalTarget) {
+  if (withInternalCbranch) {
+    notdec::bin2llvm::PcodeOpView cbranch;
+    cbranch.Address = address;
+    cbranch.InstructionSize = 2;
+    cbranch.Mnemonic = mnemonic;
+    cbranch.Opcode = notdec::bin2llvm::PcodeOpcode::CBranch;
+    cbranch.OpcodeName = "CBRANCH";
+    notdec::bin2llvm::VarnodeView target;
+    target.Space = "ram";
+    target.Offset = internalTarget;
+    target.Size = 8;
+    cbranch.Inputs.push_back(std::move(target));
+    cbranch.Inputs.push_back(constVarnode(1, 1));
+    program.Ops.push_back(cbranch);
+  }
+  notdec::bin2llvm::PcodeOpView copy = x87StackCopyOp(
+      address, 2, 0x1100, 0x1100 + slotIndex * 0x10, "ST0",
+      "ST" + std::to_string(slotIndex));
+  copy.Mnemonic = mnemonic;
+  program.Ops.push_back(copy);
+}
+
+bool checkUniqueSubSliceRead(bool bigEndian) {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.IsBigEndian = bigEndian;
+
+  // 16 字节宽写读入一个非常量值（LOAD 的结果不会被折叠掉 lshr/trunc）。
+  notdec::bin2llvm::PcodeOpView load;
+  load.Address = 0x1000;
+  load.InstructionSize = 4;
+  load.Opcode = notdec::bin2llvm::PcodeOpcode::Load;
+  load.OpcodeName = "LOAD";
+  load.Output = uniqueVarnode(0x7500, 16);
+  load.Inputs.push_back(constVarnode(0, 8));
+  load.Inputs.push_back(ramVarnode(0x3000, 8));
+  program.Ops.push_back(load);
+  // 低 8 字节与高 8 字节的子切片读，落到各自不重叠的 unique 槽里留痕。
+  program.Ops.push_back(uniqueSliceCopyOp(0x1004, 0x7510, 8, 0x7500, 8));
+  program.Ops.push_back(uniqueSliceCopyOp(0x1005, 0x7518, 8, 0x7508, 8));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName =
+      bigEndian ? "unique_subslice_be" : "unique_subslice_le";
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+
+  std::vector<unsigned> truncSeq;
+  std::vector<unsigned> lshr64Seq;
+  unsigned sequence = 0;
+  if (function != nullptr) {
+    for (llvm::BasicBlock &block : *function) {
+      for (llvm::Instruction &instruction :
+           block.instructionsWithoutDebug()) {
+        ++sequence;
+        if (llvm::isa<llvm::TruncInst>(&instruction)) {
+          truncSeq.push_back(sequence);
+        }
+        if (auto *binary =
+                llvm::dyn_cast<llvm::BinaryOperator>(&instruction);
+            binary != nullptr &&
+            binary->getOpcode() == llvm::Instruction::LShr) {
+          if (auto *shift = llvm::dyn_cast<llvm::ConstantInt>(
+                  binary->getOperand(1))) {
+            if (shift->getZExtValue() == 64) {
+              lshr64Seq.push_back(sequence);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 小端：低切片位移 0（先 trunc）、高切片 lshr 64 后 trunc；
+  // 大端反之。用两条 trunc 与一条 lshr 的相对顺序区分字节序是否对齐。
+  bool orderOk = lshr64Seq.size() == 1 && truncSeq.size() == 2 &&
+                 (bigEndian ? (lshr64Seq[0] < truncSeq[0])
+                            : (lshr64Seq[0] > truncSeq[0]));
+  return expect(module != nullptr, errorMessage) &&
+         expect(function != nullptr, "unique sub-slice function is missing") &&
+         expect(!functionCallsUnknown(function),
+                "unique sub-slice read fell back to notdec.unknown") &&
+         expect(orderOk,
+                bigEndian ? "big-endian unique sub-slice shift was wrong"
+                          : "little-endian unique sub-slice shift was wrong") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after unique sub-slice read");
+}
+
+bool testUniqueSubSliceReadExtractsLowAndHighSlices() {
+  return checkUniqueSubSliceRead(false) && checkUniqueSubSliceRead(true);
+}
+
+bool testUniqueOverlappingWriteInvalidatesStaleEntry() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  program.Registers.push_back({"register", 0x0, 8, "RAX"});
+
+  notdec::bin2llvm::PcodeOpView write8;
+  write8.Address = 0x1000;
+  write8.InstructionSize = 1;
+  write8.Opcode = notdec::bin2llvm::PcodeOpcode::Copy;
+  write8.OpcodeName = "COPY";
+  write8.Output = uniqueVarnode(0x7500, 8);
+  write8.Inputs.push_back(constVarnode(0x1111, 8));
+  program.Ops.push_back(write8);
+
+  notdec::bin2llvm::PcodeOpView write16;
+  write16.Address = 0x1001;
+  write16.InstructionSize = 1;
+  write16.Opcode = notdec::bin2llvm::PcodeOpcode::Copy;
+  write16.OpcodeName = "COPY";
+  write16.Output = uniqueVarnode(0x7500, 16);
+  write16.Inputs.push_back(constVarnode(0x2222, 16));
+  program.Ops.push_back(write16);
+
+  notdec::bin2llvm::PcodeOpView read8;
+  read8.Address = 0x1002;
+  read8.InstructionSize = 1;
+  read8.Opcode = notdec::bin2llvm::PcodeOpcode::Copy;
+  read8.OpcodeName = "COPY";
+  read8.Output = registerVarnode(0x0, 8, "RAX");
+  read8.Inputs.push_back(uniqueVarnode(0x7500, 8));
+  program.Ops.push_back(read8);
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "unique_overlap_invalidate";
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+  llvm::GlobalVariable *rax =
+      module ? module->getGlobalVariable("RAX") : nullptr;
+
+  bool storedNew = false;
+  bool storedStale = false;
+  if (function != nullptr && rax != nullptr) {
+    for (llvm::BasicBlock &block : *function) {
+      for (llvm::Instruction &instruction :
+           block.instructionsWithoutDebug()) {
+        auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+        if (store == nullptr ||
+            store->getPointerOperand()->stripPointerCasts() != rax) {
+          continue;
+        }
+        if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(
+                store->getValueOperand())) {
+          storedNew |= constant->getZExtValue() == 0x2222;
+          storedStale |= constant->getZExtValue() == 0x1111;
+        }
+      }
+    }
+  }
+
+  return expect(module != nullptr, errorMessage) &&
+         expect(function != nullptr, "unique overlap function is missing") &&
+         expect(storedNew,
+                "overlapping unique write did not supply the new 0x2222") &&
+         expect(!storedStale,
+                "overlapping unique write kept the stale 0x1111 entry") &&
+         expect(!functionCallsUnknown(function),
+                "unique overlap read fell back to notdec.unknown") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after unique overlap invalidation");
+}
+
+bool testUniqueUncoveredReadFallsBackToUnknown() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+
+  notdec::bin2llvm::PcodeOpView write8;
+  write8.Address = 0x1000;
+  write8.InstructionSize = 1;
+  write8.Opcode = notdec::bin2llvm::PcodeOpcode::Copy;
+  write8.OpcodeName = "COPY";
+  write8.Output = uniqueVarnode(0x7500, 8);
+  write8.Inputs.push_back(constVarnode(0x1111, 8));
+  program.Ops.push_back(write8);
+  // 读宽于已缓存条目、以及起点偏移未被覆盖的子切片，都必须保守回退。
+  program.Ops.push_back(uniqueSliceCopyOp(0x1001, 0x7510, 16, 0x7500, 16));
+  program.Ops.push_back(uniqueSliceCopyOp(0x1002, 0x7520, 8, 0x7504, 8));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "unique_uncovered_fallback";
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+
+  return expect(module != nullptr, errorMessage) &&
+         expect(function != nullptr, "unique uncovered function is missing") &&
+         expect(functionCallsNamed(function, "notdec.unknown.i128", false),
+                "16-byte read beyond the cached 8-byte entry did not fall "
+                "back to notdec.unknown") &&
+         expect(functionCallsNamed(function, "notdec.unknown.i64", false),
+                "offset sub-slice read did not fall back to notdec.unknown") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after unique uncovered fallback");
+}
+
+bool testX87FcmovDeepSlotLowersToPeekSelectWithoutSplit() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  addX87FlagRegisters(program);
+  addX87FcmovOps(program, 0x1000, "FCMOVBE", 2, true, 0x1002);
+  addX87FcmovOps(program, 0x1002, "FCMOVNBE", 3, true, 0x1004);
+  program.Ops.push_back(returnOp(0x1004));
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "x87_fcmov_deep_slot";
+  config.EntryAddress = 0x1000;
+  config.BlockRanges.emplace(0x1000, 0x1005);
+  config.BlockSuccessors.emplace(0x1000, std::vector<uint64_t>{});
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+
+  unsigned nativeBlocks = 0;
+  bool hasInternalBlock = false;
+  std::vector<llvm::SelectInst *> selects;
+  if (function != nullptr) {
+    for (llvm::BasicBlock &block : *function) {
+      nativeBlocks += block.getName() == "bb_1000" ? 1 : 0;
+      hasInternalBlock |= block.getName().starts_with("bb_1000") &&
+                          block.getName() != "bb_1000";
+      for (llvm::Instruction &instruction :
+           block.instructionsWithoutDebug()) {
+        if (auto *select = llvm::dyn_cast<llvm::SelectInst>(&instruction)) {
+          selects.push_back(select);
+        }
+      }
+    }
+  }
+
+  // FCMOVNBE 的条件必须是 !(CF | ZF)：select 条件为 xor(or(CF, ZF), true)。
+  bool nbeConditionNegatesOr = false;
+  if (selects.size() == 2) {
+    if (auto *xorOp =
+            llvm::dyn_cast<llvm::BinaryOperator>(selects[1]->getCondition());
+        xorOp != nullptr &&
+        xorOp->getOpcode() == llvm::Instruction::Xor) {
+      auto *last = llvm::dyn_cast<llvm::ConstantInt>(xorOp->getOperand(1));
+      auto *orOp =
+          llvm::dyn_cast<llvm::BinaryOperator>(xorOp->getOperand(0));
+      nbeConditionNegatesOr =
+          last != nullptr && last->getZExtValue() == 1 &&
+          orOp != nullptr &&
+          orOp->getOpcode() == llvm::Instruction::Or;
+    }
+  }
+
+  return expect(module != nullptr, errorMessage) &&
+         expect(function != nullptr, "x87 fcmov deep function is missing") &&
+         expect(nativeBlocks == 1 && !hasInternalBlock,
+                "x87 fcmov internal CBRANCH split the native block") &&
+         expect(!functionCallsUnknown(function),
+                "x87 fcmov fell back to notdec.unknown") &&
+         expect(functionPeeksX87Slot(function, 2),
+                "x87 fcmovbe st(2) did not peek slot 2") &&
+         expect(functionPeeksX87Slot(function, 3),
+                "x87 fcmovnbe st(3) did not peek slot 3") &&
+         expect(selects.size() == 2,
+                "x87 fcmov did not emit exactly two selects") &&
+         expect(nbeConditionNegatesOr,
+                "x87 fcmovnbe condition is not !(CF|ZF)") &&
+         expect(functionUsesGlobal(function, "ST0"),
+                "x87 fcmov did not rewrite the ST0 window") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after x87 fcmovcc window move");
+}
+
+bool checkX87FcmovSingle(const std::string &mnemonic, uint32_t slot,
+                         unsigned expectedSelects, bool expectedST1,
+                         bool expectedCF, bool expectedZF) {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  addX87FlagRegisters(program);
+  addX87FcmovOps(program, 0x1000, mnemonic, slot, false, 0);
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "x87_fcmov_single";
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+
+  return expect(module != nullptr, errorMessage) &&
+         expect(function != nullptr, "x87 fcmov single function is missing") &&
+         expect(countSelects(function) == expectedSelects,
+                mnemonic + " emitted the wrong number of selects") &&
+         expect(!functionCallsNamed(function, "notdec.x87.peek", true),
+                mnemonic + " called notdec.x87.peek for a window slot") &&
+         expect(functionUsesGlobal(function, "ST1") == expectedST1,
+                mnemonic + " ST1 window use did not match the slot") &&
+         expect(functionUsesGlobal(function, "CF") == expectedCF,
+                mnemonic + " CF read did not match its condition") &&
+         expect(functionUsesGlobal(function, "ZF") == expectedZF,
+                mnemonic + " ZF read did not match its condition") &&
+         expect(!functionCallsUnknown(function),
+                mnemonic + " fell back to notdec.unknown") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after single x87 fcmovcc");
+}
+
+bool testX87FcmovWindowSlotAndSelfNoop() {
+  // st(1) 在窗口内：读 @ST1、不 peek、条件只读 CF（FCMOVB），发一条 select。
+  bool windowSlot =
+      checkX87FcmovSingle("FCMOVB", 1, 1, true, true, false);
+  // st(0) 自移动是无操作：不发 select、不读 CF/ZF、不 peek。
+  bool selfNoop =
+      checkX87FcmovSingle("FCMOVBE", 0, 0, false, false, false);
+  return windowSlot && selfNoop;
+}
+
+bool testX87MalformedFcmovIsConservativelySkipped() {
+  llvm::LLVMContext context;
+  notdec::bin2llvm::PcodeProgram program;
+  addX64Registers(program);
+  addX87FlagRegisters(program);
+
+  // 助记符是 FCMOVBE、也碰到 x87 栈，但没有 ST0 = COPY st(i) 的写回形状：
+  // classify 必须保守跳过，不发 select / peek，普通路径继续降低。
+  notdec::bin2llvm::PcodeOpView copy;
+  copy.Address = 0x1000;
+  copy.InstructionSize = 2;
+  copy.Mnemonic = "FCMOVBE";
+  copy.Opcode = notdec::bin2llvm::PcodeOpcode::Copy;
+  copy.OpcodeName = "COPY";
+  copy.Output = uniqueVarnode(0x6000, 10);
+  copy.Inputs.push_back(registerVarnode(0x1100, 10, "ST0"));
+  program.Ops.push_back(copy);
+
+  notdec::bin2llvm::PcodeLoweringConfig config;
+  config.EntryFunctionName = "x87_fcmov_malformed";
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::Module> module =
+      notdec::bin2llvm::buildPcodeModule(context, program, config,
+                                         errorMessage);
+  llvm::Function *function =
+      module ? module->getFunction(config.EntryFunctionName) : nullptr;
+
+  return expect(module != nullptr, errorMessage) &&
+         expect(function != nullptr, "malformed x87 fcmov function is missing") &&
+         expect(countSelects(function) == 0,
+                "malformed x87 fcmov emitted a select") &&
+         expect(!functionCallsNamed(function, "notdec.x87.peek", true),
+                "malformed x87 fcmov called notdec.x87.peek") &&
+         expect(functionUsesGlobal(function, "ST0"),
+                "malformed x87 fcmov fallback did not read ST0") &&
+         expect(!llvm::verifyModule(*module, &llvm::errs()),
+                "module failed verifier after malformed x87 fcmovcc skip");
+}
+
 } // namespace
 
 int main() {
@@ -4049,6 +4518,12 @@ int main() {
   ok &= testX87FstenvFoldsToIntrinsicCall();
   ok &= testX87FldenvFoldsToIntrinsicCall();
   ok &= testX87FabsChsFoldsToDirectUnary();
+  ok &= testUniqueSubSliceReadExtractsLowAndHighSlices();
+  ok &= testUniqueOverlappingWriteInvalidatesStaleEntry();
+  ok &= testUniqueUncoveredReadFallsBackToUnknown();
+  ok &= testX87FcmovDeepSlotLowersToPeekSelectWithoutSplit();
+  ok &= testX87FcmovWindowSlotAndSelfNoop();
+  ok &= testX87MalformedFcmovIsConservativelySkipped();
   ok &= testMaskedRegisterReadNarrowsToNeededBytes();
   ok &= testMaskedRegisterReadKeepsWideUseOnItsOwnRead();
   ok &= testWideOnlyRegisterReadStaysWholeRegister();

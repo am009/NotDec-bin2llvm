@@ -247,6 +247,42 @@ std::optional<X87WindowSpec>
       return std::nullopt;
     }
 
+    // fcmovcc %st(0), %st(i): conditional move gated on EFLAGS.  Ghidra
+    // models it with an instruction-internal CBRANCH guarding
+    // ST0 = COPY st(i); the window model re-emits it as a select on the
+    // flag condition instead.  Without the ST0 write copy the shape is
+    // not recognizably an fcmovcc, so skip it conservatively.
+    if (mnemonic == "FCMOVB" || mnemonic == "FCMOVE" ||
+        mnemonic == "FCMOVBE" || mnemonic == "FCMOVU" ||
+        mnemonic == "FCMOVNB" || mnemonic == "FCMOVNE" ||
+        mnemonic == "FCMOVNBE" || mnemonic == "FCMOVNU") {
+      std::optional<uint32_t> index =
+          stIndexFromSt0WriteCopy(program, start, end);
+      if (!index) {
+        return std::nullopt;
+      }
+      spec.Kind = X87WindowKind::CondMove;
+      spec.SlotIndex = *index;
+      if (mnemonic == "FCMOVB") {
+        spec.CondMove = X87WindowSpec::CondMoveKind::B;
+      } else if (mnemonic == "FCMOVE") {
+        spec.CondMove = X87WindowSpec::CondMoveKind::E;
+      } else if (mnemonic == "FCMOVBE") {
+        spec.CondMove = X87WindowSpec::CondMoveKind::BE;
+      } else if (mnemonic == "FCMOVU") {
+        spec.CondMove = X87WindowSpec::CondMoveKind::U;
+      } else if (mnemonic == "FCMOVNB") {
+        spec.CondMove = X87WindowSpec::CondMoveKind::NB;
+      } else if (mnemonic == "FCMOVNE") {
+        spec.CondMove = X87WindowSpec::CondMoveKind::NE;
+      } else if (mnemonic == "FCMOVNBE") {
+        spec.CondMove = X87WindowSpec::CondMoveKind::NBE;
+      } else {
+        spec.CondMove = X87WindowSpec::CondMoveKind::NU;
+      }
+      return spec;
+    }
+
     // fxch %st(i): swap ST0 and st(i).
     if (mnemonic == "FXCH") {
       if (std::optional<uint32_t> index =
@@ -971,6 +1007,58 @@ bool PcodeLowerer::lowerX87Fxch(const X87WindowSpec &spec, std::string &errorMes
     return true;
   }
 
+bool PcodeLowerer::lowerX87CondMove(const X87WindowSpec &spec,
+                                    std::string &errorMessage) {
+  if (spec.SlotIndex == 0) {
+    return true;  // fcmovcc st(0), st(0) is a no-op
+  }
+  auto flagVarnode = [](uint64_t offset) {
+    VarnodeView varnode;
+    varnode.Space = "register";
+    varnode.Offset = offset;
+    varnode.Size = 1;
+    varnode.IsRegister = true;
+    return varnode;
+  };
+  auto readFlag = [&](uint64_t offset) {
+    return asCondition(read(flagVarnode(offset)));
+  };
+  // Intel SDM fcmovcc conditions over CF (0x200), PF (0x202), ZF (0x206).
+  llvm::Value *cond = nullptr;
+  switch (spec.CondMove) {
+  case X87WindowSpec::CondMoveKind::B:
+    cond = readFlag(0x200);
+    break;
+  case X87WindowSpec::CondMoveKind::E:
+    cond = readFlag(0x206);
+    break;
+  case X87WindowSpec::CondMoveKind::BE:
+    cond = Builder.CreateOr(readFlag(0x200), readFlag(0x206));
+    break;
+  case X87WindowSpec::CondMoveKind::U:
+    cond = readFlag(0x202);
+    break;
+  case X87WindowSpec::CondMoveKind::NB:
+    cond = Builder.CreateNot(readFlag(0x200));
+    break;
+  case X87WindowSpec::CondMoveKind::NE:
+    cond = Builder.CreateNot(readFlag(0x206));
+    break;
+  case X87WindowSpec::CondMoveKind::NBE:
+    cond = Builder.CreateNot(
+        Builder.CreateOr(readFlag(0x200), readFlag(0x206)));
+    break;
+  case X87WindowSpec::CondMoveKind::NU:
+    cond = Builder.CreateNot(readFlag(0x202));
+    break;
+  }
+  llvm::Value *st0 = readX87ST(0);
+  llvm::Value *slot = readX87Slot(spec.SlotIndex);
+  llvm::Value *selected = Builder.CreateSelect(cond, slot, st0);
+  writeX87ST(0, selected);
+  return true;
+}
+
 std::optional<int> PcodeLowerer::x87BlockDepthDelta(size_t blockIndex) const {
     int delta = 0;
     for (size_t opIndex = BlockStarts[blockIndex];
@@ -1163,7 +1251,10 @@ bool PcodeLowerer::lowerX87Window(const X87WindowSpec &spec, std::string &errorM
     // fldcw must not lower the COPY that writes it: the intrinsic returns or
     // consumes the word instead.  The same applies to all ST0..ST7 rolling
     // writes, which the window model re-emits below.
-    if (!spec.WritesComparisonFlags) {
+    // fcmovcc is skipped too: its internal CBRANCH and flag temps are
+    // group-private, and the select re-emits the whole instruction.
+    if (!spec.WritesComparisonFlags &&
+        spec.Kind != X87WindowKind::CondMove) {
       for (size_t index = spec.Start; index < spec.End; ++index) {
         const PcodeOpView &op = (*CurrentProgramOps)[index];
         if ((spec.SuppressLoads && op.Opcode == PcodeOpcode::Load) ||
@@ -1208,6 +1299,8 @@ bool PcodeLowerer::lowerX87Window(const X87WindowSpec &spec, std::string &errorM
       return lowerX87Compare(spec, errorMessage);
     case X87WindowKind::Fxch:
       return lowerX87Fxch(spec, errorMessage);
+    case X87WindowKind::CondMove:
+      return lowerX87CondMove(spec, errorMessage);
     }
     return false;
   }

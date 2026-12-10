@@ -67,6 +67,95 @@ void PcodeLowerer::syncRegisterCacheBlock() {
     }
   }
 
+void PcodeLowerer::clearCachedValues() {
+  Values.clear();
+  UniqueRanges.clear();
+}
+
+void PcodeLowerer::replaceCachedValue(llvm::Value *oldValue,
+                                      llvm::Value *newValue) {
+  for (auto &pair : Values) {
+    if (pair.second == oldValue) {
+      pair.second = newValue;
+    }
+  }
+  for (auto &entry : UniqueRanges) {
+    if (entry.Value == oldValue) {
+      entry.Value = newValue;
+    }
+  }
+}
+
+void PcodeLowerer::cacheValue(const VarnodeView &varnode,
+                              llvm::Value *value) {
+  if (varnode.Space == "unique" && varnode.Size > 0) {
+    // 重叠写必须让旧的整值失效：SLEIGH 把一条 i64 拆成两次子写、或先写
+    // 8 字节再写 16 字节覆盖时，旧条目不失效就会被子切片读误用。区间
+    // 重叠用减法判断（两个区间重叠当且仅当较晚的起点落在另一区间内），
+    // 避免 Offset + Size 的 uint64 溢出。
+    for (auto it = UniqueRanges.begin(); it != UniqueRanges.end();) {
+      bool overlaps =
+          (varnode.Offset >= it->Offset &&
+           varnode.Offset - it->Offset < it->Size) ||
+          (it->Offset >= varnode.Offset &&
+           it->Offset - varnode.Offset < varnode.Size);
+      if (!overlaps) {
+        ++it;
+        continue;
+      }
+      VarnodeView stale{"unique", it->Offset, it->Size};
+      Values.erase(varnodeKey(stale));
+      it = UniqueRanges.erase(it);
+    }
+    UniqueRanges.push_back({varnode.Offset, varnode.Size, value});
+  }
+  Values[varnodeKey(varnode)] = value;
+}
+
+llvm::Value *PcodeLowerer::lookupCachedValue(const VarnodeView &varnode) {
+  auto it = Values.find(varnodeKey(varnode));
+  if (it != Values.end()) {
+    return visibleCachedValue(varnode, it->second);
+  }
+  if (varnode.Space != "unique" || varnode.Size == 0) {
+    return nullptr;
+  }
+  // 子切片读：同一 unique 临时量先以整值写过（如一条 16 字节宽指令的
+  // 临时量、之后按 i64 读低/高半），时序上 SLEIGH 经常只写整值、按子
+  // 切片读。找覆盖该子区间的最窄条目，抽出对应字节。
+  const UniqueCachedRange *best = nullptr;
+  for (const auto &entry : UniqueRanges) {
+    if (entry.Size < varnode.Size || varnode.Offset < entry.Offset ||
+        varnode.Offset - entry.Offset > entry.Size - varnode.Size) {
+      continue;
+    }
+    if (best == nullptr || entry.Size < best->Size) {
+      best = &entry;
+    }
+  }
+  if (best == nullptr) {
+    return nullptr;
+  }
+  VarnodeView covering;
+  covering.Space = "unique";
+  covering.Offset = best->Offset;
+  covering.Size = best->Size;
+  llvm::Value *whole = visibleCachedValue(covering, best->Value);
+  uint64_t byteShift = varnode.Offset - best->Offset;
+  if (CurrentProgram != nullptr && CurrentProgram->IsBigEndian) {
+    byteShift = best->Size - byteShift - varnode.Size;
+  }
+  unsigned bitShift = static_cast<unsigned>(byteShift * 8);
+  if (bitShift != 0) {
+    whole = Builder.CreateLShr(
+        whole, llvm::ConstantInt::get(whole->getType(), bitShift));
+  }
+  if (whole->getType() != intType(varnode.Size)) {
+    whole = Builder.CreateTrunc(whole, intType(varnode.Size));
+  }
+  return whole;
+}
+
 llvm::Value *PcodeLowerer::read(const VarnodeView &varnode) {
     llvm::Type *type = intType(varnode.Size);
     if (varnode.Space == "const") {
@@ -95,9 +184,8 @@ llvm::Value *PcodeLowerer::read(const VarnodeView &varnode) {
           type, llvm::APInt(bitWidth(varnode.Size), varnode.Offset));
     }
 
-    auto it = Values.find(varnodeKey(varnode));
-    if (it != Values.end()) {
-      return visibleCachedValue(varnode, it->second);
+    if (llvm::Value *cached = lookupCachedValue(varnode)) {
+      return cached;
     }
 
     if (varnode.Space == "ram") {
@@ -267,7 +355,7 @@ void PcodeLowerer::write(const VarnodeView &varnode, llvm::Value *value) {
     if (auto *instruction = llvm::dyn_cast<llvm::Instruction>(resized)) {
       instruction->setName(valueName(varnode));
     }
-    Values[varnodeKey(varnode)] = resized;
+    cacheValue(varnode, resized);
   }
 
 llvm::Value *PcodeLowerer::visibleCachedValue(const VarnodeView &varnode,
