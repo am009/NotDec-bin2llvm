@@ -3173,7 +3173,504 @@ bool testX87St0CallOutUnobservedByPush() {
                    observedIt->second.isZero(),
                "x87 push-only ST0 call_out was reported as observed");
   return ok && verifyOk(module,
-                        "module failed verifier after unobserved ST0 call_out");
+                         "module failed verifier after unobserved ST0 call_out");
+}
+
+// 改动 1 正例：void 根函数只有高位死读（rawUse 低字节为零）、入口低字节可
+// 原样到达出口时，不应注入 ABI 返回活跃性。对应 Os/basenc FUN_371d 形状。
+bool testVoidRootWithUpperOnlyRawUseSkipsAbiReturnLive() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-void-root-upper-only-raw-use", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)rax;
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "void_root_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "void_root_upper_only_raw_use", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *exit = llvm::BasicBlock::Create(context, "exit", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *take = builder.CreateLoad(
+        llvm::Type::getInt1Ty(context), condition, "take");
+    builder.CreateCondBr(take, exit, exit);
+  }
+  llvm::IRBuilder<>(exit).CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*root, "RAX",
+                               llvm::APInt(64, 0xffffff00ULL),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, "void_root_upper_only_raw_use");
+  bool ok = expect(facts != nullptr, "void root upper-only facts missing");
+  if (facts != nullptr) {
+    const auto *raxFacts = registerFacts(*facts, "RAX");
+    ok &= expect(raxFacts != nullptr, "void root upper-only RAX facts missing");
+    ok &= expect(raxFacts != nullptr && maskEquals(raxFacts->LiveOut, 64, 0),
+                 "void root with upper-only raw use got ABI return live-out");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after void root upper-only");
+}
+
+// 改动 1 负例：入口低字节确实被读过时绝不能跳过 ABI 返回活跃性，必须保留
+// 完整 LiveOut，即使入口低字节同时可原样到达出口。
+bool testRootWithLowByteRawUseAndEntryPathKeepsAbiReturnLive() {
+  llvm::LLVMContext context;
+  llvm::Module module("demand-root-low-byte-raw-use", context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  (void)createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *condition = new llvm::GlobalVariable(
+      module, llvm::Type::getInt1Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage, nullptr, "low_raw_use_condition");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage,
+      "root_low_byte_raw_use", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", root);
+  llvm::BasicBlock *exit = llvm::BasicBlock::Create(context, "exit", root);
+  {
+    llvm::IRBuilder<> builder(entry);
+    llvm::Value *take = builder.CreateLoad(
+        llvm::Type::getInt1Ty(context), condition, "take");
+    builder.CreateCondBr(take, exit, exit);
+  }
+  llvm::IRBuilder<>(exit).CreateRetVoid();
+
+  overrideRegisterSummaryMasks(*root, "RAX", llvm::APInt(64, 0xffULL),
+                               llvm::APInt::getAllOnes(64),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, "root_low_byte_raw_use");
+  bool ok = expect(facts != nullptr, "low-byte raw-use root facts missing");
+  if (facts != nullptr) {
+    const auto *raxFacts = registerFacts(*facts, "RAX");
+    ok &= expect(raxFacts != nullptr, "low-byte raw-use RAX facts missing");
+    ok &= expect(raxFacts != nullptr &&
+                     maskEquals(raxFacts->LiveOut, 64, ~0ULL),
+                 "root with low-byte raw use lost its full ABI return live-out");
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after low-byte raw use root");
+}
+
+// 改动 2 的 RDX 夹具：根函数 `or eax, edx` 形状，高位经 RDX.entry 的
+// `and i32 %entry32, -256` 进入出口 [8:32)，低 8 位本地定值。RDX 是 ABI
+// 输入寄存器；正例其入口 [8:32) 仍可能到达出口，负例全写（MayBeEntry=0）。
+bool runRootBoolReturnWithRdxUpperEntryCase(llvm::StringRef moduleName,
+                                            llvm::StringRef functionName,
+                                            bool overwrittenUpper,
+                                            bool expectNarrow,
+                                            const char *liveMessage) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbiWithInputs(module, {"RDI", "RDX"});
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *i24 = llvm::Type::getIntNTy(context, 24);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *boolSource = new llvm::GlobalVariable(
+      module, i8, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "rdx_upper_bool_source");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", root));
+
+  llvm::Value *entry = notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, rdx, i64,
+      64, 0, nullptr, "RDX.entry");
+  llvm::Value *entry32 = builder.CreateTrunc(entry, i32, "RDX.entry.low32");
+  llvm::Value *boolByte = builder.CreateLoad(i8, boolSource, "bool.low");
+  llvm::Value *boolWide = builder.CreateZExt(boolByte, i32, "bool.low.ext");
+  llvm::Value *upperMasked = builder.CreateAnd(
+      entry32, llvm::ConstantInt::get(i32, 0xffffff00ULL), "RDX.entry.upper");
+  llvm::Value *combined =
+      builder.CreateOr(upperMasked, boolWide, "RAX.bool.or");
+  llvm::Value *low = builder.CreateTrunc(combined, i8, "RAX.exit.low.value");
+  llvm::Value *highShift = builder.CreateLShr(
+      combined, llvm::ConstantInt::get(i32, 8), "RAX.exit.high.shift");
+  llvm::Value *high = builder.CreateTrunc(highShift, i24, "RAX.exit.high");
+  notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i8, 8,
+      0, low, "RAX.exit.low");
+  notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i24,
+      24, 8, high, "RAX.exit.high");
+  notdec::bin2llvm::createNativeRegisterBoundary(
+      builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i32,
+      32, 32, llvm::ConstantInt::get(i32, 0), "RAX.exit.top");
+  builder.CreateRetVoid();
+
+  overrideRegisterSummaryMasks(
+      *root, "RDX", llvm::APInt(64, 0xffffff00ULL),
+      overwrittenUpper ? llvm::APInt(64, 0)
+                       : llvm::APInt(64, 0xffffffffffffff00ULL),
+      llvm::APInt(64, 0xffULL));
+  overrideRegisterSummaryMasks(*root, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr, "RDX upper-entry root facts missing");
+  if (facts != nullptr) {
+    const auto *raxFacts = registerFacts(*facts, "RAX");
+    ok &= expect(raxFacts != nullptr, "RDX upper-entry RAX facts missing");
+    uint64_t expectedLiveOut = expectNarrow ? 0xffULL : ~0ULL;
+    ok &= expect(
+        raxFacts != nullptr &&
+            maskEquals(raxFacts->LiveOut, 64, expectedLiveOut),
+        liveMessage);
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after RDX upper-entry root");
+}
+
+// 正例：isbase16 的 RDX 形状。RDX 低字节本地定值、高位未初始化入口经
+// `or` 带入 RAX[8:32)，LiveOut[RAX] 必须收窄到 i8。
+bool testRootBoolReturnWithAbiInputUpperEntryOrShapeNarrowsToI8() {
+  return runRootBoolReturnWithRdxUpperEntryCase(
+      "demand-root-rdx-upper-or", "root_rdx_upper_or",
+      /*overwrittenUpper=*/false, /*expectNarrow=*/true,
+      "RDX upper-entry garbage was not narrowed to an i8 RAX return");
+}
+
+// 负例：RDX 高位全写（MayBeEntry=0）是真正的已定值返回位，不能收窄。
+bool testRootWithOverwrittenAbiInputUpperBitsKeepsFullLiveOut() {
+  return runRootBoolReturnWithRdxUpperEntryCase(
+      "demand-root-rdx-upper-overwritten", "root_rdx_upper_overwritten",
+      /*overwrittenUpper=*/true, /*expectNarrow=*/false,
+      "overwritten RDX upper bits incorrectly narrowed RAX live-out");
+}
+
+// 改动 2 的 callee 夹具：callee 内 setcc 风格的 scratch 寄存器（R10）
+// 低字节本地定值、高位未初始化入口进入 callee 出口 [8:32)；根函数直接
+// 返回 callee 的 RAX。正例根函数低字节 = trunc(call_out)；负例根函数把
+// call_out 右移 8 位再截低字节，使 callee 高位进入根函数低字节。
+bool runRootBoolReturnViaCalleeScratchCase(llvm::StringRef moduleName,
+                                           llvm::StringRef functionName,
+                                           bool shiftLowFromUpper,
+                                           bool expectNarrow,
+                                           const char *liveMessage) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *i24 = llvm::Type::getIntNTy(context, 24);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *boolSource = new llvm::GlobalVariable(
+      module, i8, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "scratch_callee_bool_source");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *callee = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, "scratch_callee", module);
+  {
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", callee));
+    llvm::Value *entry = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Entry, r10,
+        i64, 64, 0, nullptr, "R10.entry");
+    llvm::Value *entry32 = builder.CreateTrunc(entry, i32, "R10.entry.low32");
+    llvm::Value *boolByte = builder.CreateLoad(i8, boolSource, "bool.low");
+    llvm::Value *boolWide = builder.CreateZExt(boolByte, i32, "bool.low.ext");
+    llvm::Value *upperMasked = builder.CreateAnd(
+        entry32, llvm::ConstantInt::get(i32, 0xffffff00ULL), "R10.entry.upper");
+    llvm::Value *combined =
+        builder.CreateOr(upperMasked, boolWide, "RAX.callee.bool");
+    llvm::Value *low = builder.CreateTrunc(combined, i8, "RAX.exit.low.value");
+    llvm::Value *highShift = builder.CreateLShr(
+        combined, llvm::ConstantInt::get(i32, 8), "RAX.exit.high.shift");
+    llvm::Value *high = builder.CreateTrunc(highShift, i24, "RAX.exit.high");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i8,
+        8, 0, low, "RAX.exit.low");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i24,
+        24, 8, high, "RAX.exit.high");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i32,
+        32, 32, llvm::ConstantInt::get(i32, 0), "RAX.exit.top");
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*callee, "R10",
+                               llvm::APInt(64, 0xffffff00ULL),
+                               llvm::APInt(64, 0xffffff00ULL),
+                               llvm::APInt(64, 0xffULL));
+  overrideRegisterSummaryMasks(*callee, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  {
+    llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", root));
+    llvm::CallInst *call = builder.CreateCall(callee);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out", 1);
+    llvm::Value *lowSource = post;
+    llvm::Value *highSource = post;
+    if (shiftLowFromUpper) {
+      lowSource = builder.CreateLShr(post, llvm::ConstantInt::get(i64, 8),
+                                     "RAX.call_out.shifted");
+      highSource = lowSource;
+    }
+    llvm::Value *low = builder.CreateTrunc(lowSource, i8, "RAX.exit.low.value");
+    llvm::Value *highShift = builder.CreateLShr(
+        highSource, llvm::ConstantInt::get(i64, 8), "RAX.exit.high.shift");
+    llvm::Value *high = builder.CreateTrunc(highShift, i24, "RAX.exit.high");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i8,
+        8, 0, low, "RAX.exit.low");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i24,
+        24, 8, high, "RAX.exit.high");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i32,
+        32, 32, llvm::ConstantInt::get(i32, 0), "RAX.exit.top");
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*root, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr, "callee scratch root facts missing");
+  if (facts != nullptr) {
+    const auto *raxFacts = registerFacts(*facts, "RAX");
+    ok &= expect(raxFacts != nullptr, "callee scratch root RAX facts missing");
+    uint64_t expectedLiveOut = expectNarrow ? 0xffULL : ~0ULL;
+    ok &= expect(
+        raxFacts != nullptr &&
+            maskEquals(raxFacts->LiveOut, 64, expectedLiveOut),
+        liveMessage);
+    if (expectNarrow) {
+      const auto *calleeFacts = functionFacts(summary, "scratch_callee");
+      ok &= expect(calleeFacts != nullptr,
+                   "callee scratch callee facts missing");
+      if (calleeFacts != nullptr) {
+        const auto *calleeRaxFacts = registerFacts(*calleeFacts, "RAX");
+        ok &= expect(calleeRaxFacts != nullptr &&
+                         maskEquals(calleeRaxFacts->LiveOut, 64, 0xffULL),
+                     "callee scratch callee RAX LiveOut was not narrowed "
+                     "to 0xff");
+        const auto *r10Facts = registerFacts(*calleeFacts, "R10");
+        ok &= expect(r10Facts != nullptr &&
+                         maskEquals(r10Facts->EntryDemanded, 64, 0),
+                     "callee scratch callee R10 EntryDemanded was not "
+                     "cleared");
+      }
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after callee scratch root");
+}
+
+// 正例：FUN_66b0 -> FUN_57c0 的 callee R10 形状。根函数出口 [8:32) 严格
+// 穿透 call_out 到达 callee 的 R10 未初始化高位入口，低字节与之无关，
+// LiveOut[RAX] 必须收窄到 i8。
+bool testRootBoolReturnViaCalleeScratchUpperEntryNarrowsToI8() {
+  return runRootBoolReturnViaCalleeScratchCase(
+      "demand-root-callee-scratch", "root_callee_scratch",
+      /*shiftLowFromUpper=*/false, /*expectNarrow=*/true,
+      "callee scratch upper garbage was not narrowed to an i8 RAX return");
+}
+
+// 负例：根函数 `return callee() >> 8` 把 callee 的上位入口移进低字节，
+// 低字节依赖 witness 入口，必须保留完整 LiveOut。
+bool testRootShiftingCalleeUpperEntryIntoLowByteKeepsFullLiveOut() {
+  return runRootBoolReturnViaCalleeScratchCase(
+      "demand-root-callee-scratch-shifted", "root_callee_scratch_shifted",
+      /*shiftLowFromUpper=*/true, /*expectNarrow=*/false,
+      "shifting callee upper entry into low byte incorrectly narrowed RAX");
+}
+
+// 改动 3 的夹具：根函数调用 helper 后写低字节常量并返回，出口 [8:32) 来自
+// helper 的 call_out(@RAX) clobber。正例 helper 是已证 void；负例 helper 的
+// 低字节退出明确来自真实计算，是非 void callee。
+bool runRootBoolReturnWithCalleeClobberCase(llvm::StringRef moduleName,
+                                            llvm::StringRef functionName,
+                                            bool voidCallee, bool expectNarrow,
+                                            const char *liveMessage) {
+  llvm::LLVMContext context;
+  llvm::Module module(moduleName, context);
+  module.setDataLayout("e-p:64:64");
+  attachTestAbi(module);
+  llvm::Type *i8 = llvm::Type::getInt8Ty(context);
+  llvm::Type *i24 = llvm::Type::getIntNTy(context, 24);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  (void)createRegisterGlobal(module, "RDI");
+  (void)createRegisterGlobal(module, "RSP");
+  auto *boolSource = new llvm::GlobalVariable(
+      module, i8, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "clobber_bool_source");
+  auto *upperSource = new llvm::GlobalVariable(
+      module, i32, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+      "clobber_upper_source");
+  auto *voidType =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false);
+
+  llvm::Function *helper = nullptr;
+  if (voidCallee) {
+    helper = llvm::Function::Create(voidType, llvm::GlobalValue::InternalLinkage,
+                                    "void_clobber_helper", module);
+    llvm::IRBuilder<>(llvm::BasicBlock::Create(context, "entry", helper))
+        .CreateRetVoid();
+    overrideRegisterSummaryMasks(*helper, "RAX", llvm::APInt(64, 0),
+                                 llvm::APInt::getAllOnes(64),
+                                 llvm::APInt::getAllOnes(64));
+  } else {
+    helper = llvm::Function::Create(voidType, llvm::GlobalValue::InternalLinkage,
+                                    "nonvoid_clobber_helper", module);
+    llvm::IRBuilder<> builder(
+        llvm::BasicBlock::Create(context, "entry", helper));
+    llvm::Value *lowByte = builder.CreateLoad(i8, boolSource, "helper.low");
+    llvm::Value *lowWide = builder.CreateZExt(lowByte, i64, "helper.low.ext");
+    llvm::Value *upper32 =
+        builder.CreateLoad(i32, upperSource, "helper.upper");
+    llvm::Value *upperWide = builder.CreateZExt(upper32, i64, "helper.upper.ext");
+    llvm::Value *upperShifted = builder.CreateShl(
+        upperWide, llvm::ConstantInt::get(i64, 8), "helper.upper.shifted");
+    llvm::Value *combined =
+        builder.CreateOr(lowWide, upperShifted, "helper.return");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i64,
+        64, 0, combined, "RAX.exit");
+    builder.CreateRetVoid();
+    overrideRegisterSummaryMasks(*helper, "RAX", llvm::APInt(64, 0xffULL),
+                                 llvm::APInt(64, 0),
+                                 llvm::APInt::getAllOnes(64));
+  }
+
+  llvm::Function *root = llvm::Function::Create(
+      voidType, llvm::GlobalValue::InternalLinkage, functionName, module);
+  {
+    llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", root));
+    llvm::CallInst *call = builder.CreateCall(helper);
+    notdec::bin2llvm::setNativeRegisterCallsiteId(*call, 1);
+    llvm::Value *post = notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::CallOut, rax,
+        i64, 64, 0, llvm::ConstantInt::get(i64, 0), "RAX.call_out", 1);
+    llvm::Value *upperMasked = builder.CreateAnd(
+        post, llvm::ConstantInt::get(i64, 0xffffffffffffff00ULL),
+        "RAX.call_out.upper");
+    llvm::Value *combined = builder.CreateOr(
+        upperMasked, llvm::ConstantInt::get(i64, 1), "RAX.bool.return");
+    llvm::Value *low = builder.CreateTrunc(combined, i8, "RAX.exit.low.value");
+    llvm::Value *highShift = builder.CreateLShr(
+        combined, llvm::ConstantInt::get(i64, 8), "RAX.exit.high.shift");
+    llvm::Value *high = builder.CreateTrunc(highShift, i24, "RAX.exit.high");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i8,
+        8, 0, low, "RAX.exit.low");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i24,
+        24, 8, high, "RAX.exit.high");
+    notdec::bin2llvm::createNativeRegisterBoundary(
+        builder, notdec::bin2llvm::NativeRegisterBoundaryKind::Exit, rax, i32,
+        32, 32, llvm::ConstantInt::get(i32, 0), "RAX.exit.top");
+    builder.CreateRetVoid();
+  }
+  overrideRegisterSummaryMasks(*root, "RAX", llvm::APInt(64, 0),
+                               llvm::APInt(64, 0),
+                               llvm::APInt::getAllOnes(64));
+
+  notdec::bin2llvm::NativeRegisterDemandSummary summary =
+      notdec::bin2llvm::runNativeRegisterDemandAnalysis(module);
+  if (::getenv("NOTDEC_DEBUG_DEMAND_TEST") != nullptr) {
+    module.print(llvm::errs(), nullptr);
+  }
+  const auto *facts = functionFacts(summary, functionName);
+  bool ok = expect(facts != nullptr, "callee clobber root facts missing");
+  if (facts != nullptr) {
+    const auto *raxFacts = registerFacts(*facts, "RAX");
+    ok &= expect(raxFacts != nullptr, "callee clobber root RAX facts missing");
+    uint64_t expectedLiveOut = expectNarrow ? 0xffULL : ~0ULL;
+    ok &= expect(
+        raxFacts != nullptr &&
+            maskEquals(raxFacts->LiveOut, 64, expectedLiveOut),
+        liveMessage);
+    if (voidCallee) {
+      const auto *calleeFacts =
+          functionFacts(summary, "void_clobber_helper");
+      ok &= expect(calleeFacts != nullptr,
+                   "void clobber helper facts missing");
+      if (calleeFacts != nullptr) {
+        const auto *calleeRaxFacts = registerFacts(*calleeFacts, "RAX");
+        ok &= expect(calleeRaxFacts != nullptr &&
+                         maskEquals(calleeRaxFacts->LiveOut, 64, 0),
+                     "void clobber helper RAX LiveOut was not cleared");
+      }
+    }
+  }
+  return ok && verifyOk(module,
+                        "module failed verifier after callee clobber root");
+}
+
+// 正例：FUN_6d82 -> FUN_3814 的 void helper clobber 形状。出口 [8:32) 是
+// void callee 的 call_out clobber、低字节完全本地定值，LiveOut 必须收窄。
+bool testRootBoolReturnWithVoidInternalCalleeUpperClobberNarrowsToI8() {
+  return runRootBoolReturnWithCalleeClobberCase(
+      "demand-root-void-clobber", "root_void_clobber",
+      /*voidCallee=*/true, /*expectNarrow=*/true,
+      "void callee upper clobber was not narrowed to an i8 RAX return");
+}
+
+// 负例：同形状但 callee 是非 void（低字节来自真实计算），其上位不能当成
+// void clobber 垃圾收窄，必须保留完整 LiveOut。
+bool testRootReturnWithNonVoidCalleeUpperBitsKeepsFullLiveOut() {
+  return runRootBoolReturnWithCalleeClobberCase(
+      "demand-root-nonvoid-clobber", "root_nonvoid_clobber",
+      /*voidCallee=*/false, /*expectNarrow=*/false,
+      "non-void callee upper bits incorrectly narrowed RAX live-out");
 }
 
 } // namespace
@@ -3216,5 +3713,13 @@ int main() {
   ok &= testInternalVarArgCrossRegisterCallOutMoveIsObserved();
   ok &= testX87St0CallOutObservedByStore();
   ok &= testX87St0CallOutUnobservedByPush();
+  ok &= testVoidRootWithUpperOnlyRawUseSkipsAbiReturnLive();
+  ok &= testRootWithLowByteRawUseAndEntryPathKeepsAbiReturnLive();
+  ok &= testRootBoolReturnWithAbiInputUpperEntryOrShapeNarrowsToI8();
+  ok &= testRootBoolReturnViaCalleeScratchUpperEntryNarrowsToI8();
+  ok &= testRootWithOverwrittenAbiInputUpperBitsKeepsFullLiveOut();
+  ok &= testRootShiftingCalleeUpperEntryIntoLowByteKeepsFullLiveOut();
+  ok &= testRootBoolReturnWithVoidInternalCalleeUpperClobberNarrowsToI8();
+  ok &= testRootReturnWithNonVoidCalleeUpperBitsKeepsFullLiveOut();
   return ok ? 0 : 1;
 }
