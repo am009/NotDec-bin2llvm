@@ -211,7 +211,8 @@ env \
 注意：
 
 - 必须等上一次进程完全退出后再续跑，严禁对同一个 `conversation_id` 并发发送请求；
-- 续跑时需重新传入代理环境变量与 `--dangerously-skip-permissions`。
+- 续跑时需重新传入代理环境变量与 `--dangerously-skip-permissions`；
+- 本节示例的 `--model gemini-4-neon-high` 只是"续跑一个 neon 阶段一会话"的写法；两段式的阶段二接续不走 `-r`（见 §6），不要用本节模板把阶段二误续成 neon 会话。另注意：`agy` CLI 没有 fork/分支会话的功能（`agy conversations` 只有 `list`/`clean`/`compact`），同一会话只能串行 `-r` 续跑，不能从一个会话分叉出多个并行子会话。
 
 ## 9. 长任务运行与中断恢复
 
