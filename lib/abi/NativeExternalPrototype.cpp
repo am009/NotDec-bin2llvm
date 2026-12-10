@@ -1000,6 +1000,7 @@ const NativeExternalPrototypeMap &defaultNativeExternalPrototypes() {
       {"usleep", {1, false}},
       {"wait", {1, false}},
       {"waitpid", {3, false}},
+      {"wcrtomb", {3, false, false}},
       {"write", {3, false}},
       {"writev", {3, false}},
     };

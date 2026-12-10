@@ -1775,6 +1775,581 @@ void testClobberedPadOutgoingAndEscapeKept() {
         "outgoing-and-escape module verifies after the pass");
 }
 
+// fp80 测试构造：动态 alloca 后同一条 CSE load @R10 被两条 push 共用，
+// 中间夹 lea %rbp->%r9；第二条 push 后 store i80 [rsp]，call 后 pop %rcx /
+// pop %rsi，RCX 经 partial_write 0+32 全宽覆写，RSI 全宽覆写。
+llvm::Function *buildFp80Caller(llvm::Module &module,
+                                llvm::GlobalVariable *rsp,
+                                llvm::GlobalVariable *r10,
+                                llvm::GlobalVariable *rcx,
+                                llvm::GlobalVariable *rsi,
+                                llvm::GlobalVariable *rax,
+                                llvm::GlobalVariable *r9,
+                                llvm::GlobalVariable *rbp,
+                                bool observedBetween) {
+  llvm::LLVMContext &context = module.getContext();
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "fp80_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  llvm::PointerType *pointerType = llvm::PointerType::get(context, 0);
+  subtractDynamicStackPointer(builder, rsp, rax);
+  builder.CreateCall(module.getFunction("ext_setup"));
+  llvm::Value *shared = builder.CreateLoad(i64, r10);
+  llvm::Value *sp0 = builder.CreateLoad(i64, rsp);
+  llvm::Value *sp1 = builder.CreateAdd(sp0, builder.getInt64(-8));
+  builder.CreateStore(sp1, rsp);
+  builder.CreateStore(shared, builder.CreateIntToPtr(sp1, pointerType));
+  if (observedBetween) {
+    llvm::Value *extra =
+        builder.CreateLoad(i64, builder.CreateIntToPtr(sp1, pointerType));
+    builder.CreateStore(extra, rax);
+  }
+  llvm::Value *rbpValue = builder.CreateLoad(i64, rbp);
+  llvm::Value *lea = builder.CreateAdd(rbpValue, builder.getInt64(-1020));
+  builder.CreateStore(lea, r9);
+  llvm::Value *sp1b = builder.CreateLoad(i64, rsp);
+  llvm::Value *sp2 = builder.CreateAdd(sp1b, builder.getInt64(-8));
+  builder.CreateStore(sp2, rsp);
+  builder.CreateStore(shared, builder.CreateIntToPtr(sp2, pointerType));
+  auto *i80 = llvm::IntegerType::get(context, 80);
+  builder.CreateStore(llvm::ConstantInt::get(i80, 1),
+                      builder.CreateIntToPtr(sp2, pointerType));
+  builder.CreateCall(module.getFunction("__snprintf_chk"));
+  popRegister(builder, rsp, rcx);
+  popRegister(builder, rsp, rsi);
+  partialWriteLow32(builder, rcx, 0);
+  {
+    llvm::Function *callee =
+        notdec::bin2llvm::getOrInsertNativeRegisterPartialWrite(
+            module, pointerType, builder.getInt32Ty(), 64, 32);
+    builder.CreateCall(callee, {rcx, builder.getInt32(0),
+                                builder.getInt64(32)});
+  }
+  builder.CreateStore(builder.getInt64(1), rsi);
+  builder.CreateRetVoid();
+  return caller;
+}
+
+size_t countI80Stores(llvm::Function &function) {
+  size_t count = 0;
+  for (llvm::Instruction &inst : llvm::instructions(function)) {
+    auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+    if (store != nullptr &&
+        store->getValueOperand()->getType()->isIntegerTy(80)) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// 正例 1：fp80 双 push 消除（共享 CSE load 批量擦除）。
+void testClobberedFp80DoublePushEliminated() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-fp80", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  attachAbi(module);
+  (void)declareExternalVoid(module, "ext_setup");
+  (void)declareExternalVoid(module, "__snprintf_chk");
+  llvm::Function *caller =
+      buildFp80Caller(module, rsp, r10, rcx, rsi, rax, r9, rbp, false);
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "fp80 module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*caller, rsp);
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 2,
+        "fp80 double push rewritten");
+  check(countLoadsOf(*caller, r10) == 0,
+        "fp80 shared CSE register read removed");
+  check(countI80Stores(*caller) == 1, "fp80 i80 store kept");
+  check(countStoresTo(*caller, rsp) == rspStoresBefore,
+        "fp80 @RSP updates are preserved");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "fp80 module verifies after the pass");
+}
+
+// 负例 1：两条 push 之间存在对补位槽的额外 load，必须保守拒绝。
+void testFp80DoublePushObservedBeforeFpStoreKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-fp80-observed", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rsi = createRegisterGlobal(module, "RSI");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::GlobalVariable *rbp = createRegisterGlobal(module, "RBP");
+  attachAbi(module);
+  (void)declareExternalVoid(module, "ext_setup");
+  (void)declareExternalVoid(module, "__snprintf_chk");
+  llvm::Function *caller =
+      buildFp80Caller(module, rsp, r10, rcx, rsi, rax, r9, rbp, true);
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "observed fp80 slot is not a clobbered pad");
+  check(countLoadsOf(*caller, r10) == 1,
+        "observed fp80 shared register read is kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "fp80-observed module verifies after the pass");
+}
+
+// 正例 2：wrapper 在全部返回路径上调用外部 fwrite（一条路径后调内部函数），
+// 调用者在其后 push %r10 可按 MustCallExternal 消除。
+void testClobberedPadInternalMustCallExternal() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-mustcall", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  attachAbi(module);
+  llvm::Function *fwriteFn = declareExternalVoid(module, "fwrite");
+  llvm::Function *snprintf = declareExternalVoid(module, "__snprintf_chk");
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *internalHelper = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "trivial_helper", module);
+  {
+    llvm::BasicBlock *helperEntry =
+        llvm::BasicBlock::Create(context, "entry", internalHelper);
+    llvm::IRBuilder<> helperBuilder(helperEntry);
+    helperBuilder.CreateRetVoid();
+  }
+  llvm::Function *wrapper = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "ext_wrapper", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", wrapper);
+    llvm::BasicBlock *pathA =
+        llvm::BasicBlock::Create(context, "path_a", wrapper);
+    llvm::BasicBlock *pathB =
+        llvm::BasicBlock::Create(context, "path_b", wrapper);
+    llvm::BasicBlock *join =
+        llvm::BasicBlock::Create(context, "join", wrapper);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCondBr(builder.getInt1(false), pathA, pathB);
+    builder.SetInsertPoint(pathA);
+    builder.CreateCall(fwriteFn);
+    builder.CreateBr(join);
+    builder.SetInsertPoint(pathB);
+    builder.CreateCall(fwriteFn);
+    builder.CreateCall(internalHelper);
+    builder.CreateBr(join);
+    builder.SetInsertPoint(join);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "mustcall_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *left = llvm::BasicBlock::Create(context, "left", caller);
+  llvm::BasicBlock *right = llvm::BasicBlock::Create(context, "right", caller);
+  llvm::BasicBlock *join = llvm::BasicBlock::Create(context, "join", caller);
+  {
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCall(wrapper);
+    pushRegister(builder, rsp, r10);
+    pushConstant(builder, rsp, 0);
+    builder.CreateCondBr(builder.getInt1(false), left, right);
+    builder.SetInsertPoint(left);
+    (void)builder.CreateSelect(builder.getInt1(false), builder.getInt64(1),
+                               builder.getInt64(2));
+    builder.CreateBr(join);
+    builder.SetInsertPoint(right);
+    builder.CreateBr(join);
+    builder.SetInsertPoint(join);
+    builder.CreateCall(snprintf);
+    addStackPointer(builder, rsp, 16);
+    builder.CreateRetVoid();
+  }
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "mustcall module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 1,
+        "must-call-external internal callee clobbers pad register");
+  check(countLoadsOf(*caller, r10) == 0,
+        "mustcall clobbered pad register read removed");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "mustcall module verifies after the pass");
+}
+
+// 负例 2：maybe_ext 只有一条分支调 fwrite，另一分支直接 ret，不得命中摘要。
+void testClobberedPadInternalPartialExternalKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-partial-ext", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  attachAbi(module);
+  llvm::Function *fwriteFn = declareExternalVoid(module, "fwrite");
+  llvm::Function *snprintf = declareExternalVoid(module, "__snprintf_chk");
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *maybeExt = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "maybe_ext", module);
+  {
+    llvm::BasicBlock *entry =
+        llvm::BasicBlock::Create(context, "entry", maybeExt);
+    llvm::BasicBlock *pathA =
+        llvm::BasicBlock::Create(context, "path_a", maybeExt);
+    llvm::BasicBlock *pathB =
+        llvm::BasicBlock::Create(context, "path_b", maybeExt);
+    llvm::BasicBlock *join =
+        llvm::BasicBlock::Create(context, "join", maybeExt);
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCondBr(builder.getInt1(false), pathA, pathB);
+    builder.SetInsertPoint(pathA);
+    builder.CreateCall(fwriteFn);
+    builder.CreateBr(join);
+    builder.SetInsertPoint(pathB);
+    builder.CreateBr(join);
+    builder.SetInsertPoint(join);
+    builder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "partial_ext_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(maybeExt);
+  pushRegister(builder, rsp, r10);
+  pushConstant(builder, rsp, 0);
+  builder.CreateCall(snprintf);
+  addStackPointer(builder, rsp, 16);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "partial-external internal callee is not a must-call summary");
+  check(countLoadsOf(*caller, r10) == 1,
+        "partial-ext pad register read is kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "partial-ext module verifies after the pass");
+}
+
+// 正例 3：回收 pop 与补位 push 的互锁循环（共归纳），含叶函数与 unreachable 出口。
+void testClobberedPadCoinductiveReclaimPopCycle() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-coinductive", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *rdi = createRegisterGlobal(module, "RDI");
+  auto *leafMem = new llvm::GlobalVariable(
+      module, llvm::Type::getInt64Ty(context), false,
+      llvm::GlobalValue::ExternalLinkage,
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0), "leaf_mem");
+  attachAbi(module);
+  llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+  llvm::Function *snprintf = declareExternalVoid(module, "__snprintf_chk");
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *mbszero = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "mbszero_leaf", module);
+  {
+    llvm::BasicBlock *leafEntry =
+        llvm::BasicBlock::Create(context, "entry", mbszero);
+    llvm::IRBuilder<> leafBuilder(leafEntry);
+    leafBuilder.CreateStore(leafBuilder.getInt64(0), leafMem);
+    leafBuilder.CreateRetVoid();
+  }
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "coinductive_cycle", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *bb1 = llvm::BasicBlock::Create(context, "bb1", caller);
+  llvm::BasicBlock *bb2 = llvm::BasicBlock::Create(context, "bb2", caller);
+  llvm::BasicBlock *exitBranch =
+      llvm::BasicBlock::Create(context, "exit_branch", caller);
+  llvm::BasicBlock *leafExit =
+      llvm::BasicBlock::Create(context, "leaf_exit", caller);
+  llvm::BasicBlock *trapBlock =
+      llvm::BasicBlock::Create(context, "trap_bb", caller);
+  {
+    llvm::IRBuilder<> builder(entry);
+    builder.CreateCall(extSetup);
+    builder.CreateBr(bb1);
+
+    builder.SetInsertPoint(bb1);
+    pushRegister(builder, rsp, r8);
+    pushConstant(builder, rsp, 0);
+    builder.CreateStore(builder.getInt64(7), r8);
+    builder.CreateCall(snprintf);
+    popRegister(builder, rsp, r9);
+    popRegister(builder, rsp, r10);
+    builder.CreateBr(bb2);
+
+    builder.SetInsertPoint(bb2);
+    pushRegister(builder, rsp, r9);
+    pushConstant(builder, rsp, 0);
+    builder.CreateStore(builder.getInt64(7), r9);
+    builder.CreateCall(snprintf);
+    popRegister(builder, rsp, rdi);
+    builder.CreateStore(builder.getInt64(3), rdi);
+    popRegister(builder, rsp, r8);
+    builder.CreateCondBr(builder.getInt1(false), exitBranch, bb1);
+
+    builder.SetInsertPoint(exitBranch);
+    builder.CreateCondBr(builder.getInt1(false), leafExit, trapBlock);
+
+    builder.SetInsertPoint(leafExit);
+    builder.CreateCall(mbszero);
+    builder.CreateRetVoid();
+
+    builder.SetInsertPoint(trapBlock);
+    builder.CreateUnreachable();
+  }
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "coinductive module verifies before the pass");
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 2,
+        "coinductive cycle pad pushes rewritten");
+  check(countLoadsOf(*caller, r8) == 0,
+        "coinductive cycle R8 pad read removed");
+  check(countLoadsOf(*caller, r9) == 0,
+        "coinductive cycle R9 pad read removed");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "coinductive module verifies after the pass");
+}
+
+// 负例 3：pop %r8 后真实读 @R8（同寄存器保存恢复），必须保守保留。
+void testCoinductiveReclaimPopSameRegSaveKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-coinductive-kept", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r8 = createRegisterGlobal(module, "R8");
+  llvm::GlobalVariable *r9 = createRegisterGlobal(module, "R9");
+  attachAbi(module);
+  llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+  llvm::Function *snprintf = declareExternalVoid(module, "__snprintf_chk");
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "same_reg_save", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(extSetup);
+  pushRegister(builder, rsp, r8);
+  pushConstant(builder, rsp, 0);
+  builder.CreateCall(snprintf);
+  popRegister(builder, rsp, r9);
+  popRegister(builder, rsp, r8);
+  (void)builder.CreateLoad(builder.getInt64Ty(), r8);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "same-register save/restore pad push is kept");
+  check(countLoadsOf(*caller, r8) >= 1,
+        "same-register save/restore register read is kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "same-reg-save module verifies after the pass");
+}
+
+// 负例 4：循环回边有真实（非 pop）写 @RCX 到达 push %rcx，保守拒绝。
+void testClobberedPadLoopBackedgeRealWriteKept() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-loop-real-write", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  attachAbi(module);
+  llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+  llvm::Function *snprintf = declareExternalVoid(module, "__snprintf_chk");
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "loop_real_write", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::BasicBlock *loop = llvm::BasicBlock::Create(context, "loop", caller);
+  llvm::BasicBlock *exit = llvm::BasicBlock::Create(context, "exit", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(extSetup);
+  builder.CreateBr(loop);
+
+  builder.SetInsertPoint(loop);
+  pushRegister(builder, rsp, rcx);
+  pushConstant(builder, rsp, 0);
+  builder.CreateCall(snprintf);
+  addStackPointer(builder, rsp, 16);
+  builder.CreateStore(builder.getInt64(42), rcx);
+  builder.CreateCondBr(builder.getInt1(false), loop, exit);
+
+  builder.SetInsertPoint(exit);
+  builder.CreateRetVoid();
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 0,
+        "loop backedge real register write blocks pad rewrite");
+  check(countLoadsOf(*caller, rcx) == 1,
+        "loop backedge real-write register read is kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "loop-real-write module verifies after the pass");
+}
+
+// 正例 4：无动态 alloca 的函数里，第二个调用点复用相同的 entry_sp 偏移，
+// 先用 push 1 完整覆写 -8 槽再 pop %rdx 读回；该未验证读者读到的不是
+// 第一个调用点 push %r10 写入的值，故第一个调用点的补位 push 仍可消除，
+// 第二个调用点的 pop 序列与 @RDX 读保持完好。
+void testClobberedPadReusedSlotOverwrittenAtOtherCallsite() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-reused-slot-overwritten", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rdx = createRegisterGlobal(module, "RDX");
+  attachAbi(module);
+  llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+  llvm::Function *snprintf = declareExternalVoid(module, "__snprintf_chk");
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "reused_slot_caller", module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  builder.CreateCall(extSetup);
+  // 调用点 1：push %r10（补位）+ push 0 + call + add 16, %rsp 回收。
+  pushRegister(builder, rsp, r10);
+  pushConstant(builder, rsp, 0);
+  builder.CreateCall(snprintf);
+  addStackPointer(builder, rsp, 16);
+  // 调用点 2：复用相同的 entry_sp 偏移，push 1 先完整覆写 -8 槽，
+  // pop %rdx 读回的是覆写值 1，不是调用点 1 的 push %r10。
+  pushConstant(builder, rsp, 1);
+  pushConstant(builder, rsp, 2);
+  builder.CreateCall(snprintf);
+  popRegister(builder, rsp, rcx);
+  popRegister(builder, rsp, rdx);
+  (void)builder.CreateLoad(builder.getInt64Ty(), rdx);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "reused-slot module verifies before the pass");
+  size_t rspStoresBefore = countStoresTo(*caller, rsp);
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 1,
+        "first callsite pad push rewritten despite reused-slot reader");
+  check(countLoadsOf(*caller, r10) == 0,
+        "reused-slot first callsite pad register read removed");
+  check(countStoresTo(*caller, rdx) == 1,
+        "second callsite pop %rdx kept");
+  check(countLoadsOf(*caller, rdx) == 1,
+        "second callsite load @RDX kept");
+  check(countStoresTo(*caller, rsp) == rspStoresBefore,
+        "second callsite @RSP updates are preserved");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "reused-slot module verifies after the pass");
+}
+
+// 正例 5：fp80 共享 load 另有真实 live 第三 user（写 @RAX）时，两条 push
+// store 仍可消除，但该 load 不得登记为已擦除读，其前序 pop %r10 不被
+// 误判为死回收。
+void testFp80DoublePushSharedLoadWithLiveThirdUserKeptSafe() {
+  llvm::LLVMContext context;
+  llvm::Module module("stack-pad-slot-fp80-live-third-user", context);
+  llvm::GlobalVariable *rsp = createRegisterGlobal(module, "RSP");
+  llvm::GlobalVariable *r10 = createRegisterGlobal(module, "R10");
+  llvm::GlobalVariable *rcx = createRegisterGlobal(module, "RCX");
+  llvm::GlobalVariable *rax = createRegisterGlobal(module, "RAX");
+  attachAbi(module);
+  llvm::Function *extSetup = declareExternalVoid(module, "ext_setup");
+  llvm::Function *snprintf = declareExternalVoid(module, "__snprintf_chk");
+  auto *type =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+  llvm::Function *caller = llvm::Function::Create(
+      type, llvm::GlobalValue::InternalLinkage, "fp80_live_third_user",
+      module);
+  llvm::BasicBlock *entry = llvm::BasicBlock::Create(context, "entry", caller);
+  llvm::IRBuilder<> builder(entry);
+  llvm::Type *i64 = builder.getInt64Ty();
+  llvm::PointerType *pointerType = llvm::PointerType::get(context, 0);
+  subtractDynamicStackPointer(builder, rsp, rax);
+  builder.CreateCall(extSetup);
+  pushConstant(builder, rsp, 1);
+  pushConstant(builder, rsp, 2);
+  builder.CreateCall(snprintf);
+  popRegister(builder, rsp, rcx);
+  popRegister(builder, rsp, r10);
+  // %v = load @R10：同时喂给真实 live store 写 @RAX 与两条 fp80 push。
+  llvm::Value *v = builder.CreateLoad(i64, r10);
+  builder.CreateStore(v, rax);
+  llvm::Value *sp0 = builder.CreateLoad(i64, rsp);
+  llvm::Value *sp1 = builder.CreateAdd(sp0, builder.getInt64(-8));
+  builder.CreateStore(sp1, rsp);
+  builder.CreateStore(v, builder.CreateIntToPtr(sp1, pointerType));
+  llvm::Value *sp1b = builder.CreateLoad(i64, rsp);
+  llvm::Value *sp2 = builder.CreateAdd(sp1b, builder.getInt64(-8));
+  builder.CreateStore(sp2, rsp);
+  builder.CreateStore(v, builder.CreateIntToPtr(sp2, pointerType));
+  auto *i80 = llvm::IntegerType::get(context, 80);
+  builder.CreateStore(llvm::ConstantInt::get(i80, 1),
+                      builder.CreateIntToPtr(sp2, pointerType));
+  builder.CreateCall(snprintf);
+  addStackPointer(builder, rsp, 16);
+  builder.CreateRetVoid();
+
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "fp80-live-third-user module verifies before the pass");
+
+  notdec::bin2llvm::NativeStackPadSlotOptions options;
+  options.Rewrite = true;
+  (void)notdec::bin2llvm::runNativeFramePointerFold(module);
+  auto summary = notdec::bin2llvm::runNativeStackPadSlotPhase(module, options);
+
+  check(summary.ClobberedPadPushesRewritten == 2,
+        "fp80 double push rewritten despite live third user");
+  check(countLoadsOf(*caller, r10) == 1,
+        "shared fp80 load kept for live store to @RAX");
+  check(countStoresTo(*caller, r10) == 1,
+        "pop %r10 before shared fp80 load is kept");
+  check(countStoresTo(*caller, rax) == 1,
+        "live store through shared fp80 load is kept");
+  check(countI80Stores(*caller) == 1, "fp80 i80 store kept");
+  check(!llvm::verifyModule(module, &llvm::errs()),
+        "fp80-live-third-user module verifies after the pass");
+}
+
 } // namespace
 
 int main() {
@@ -1808,6 +2383,15 @@ int main() {
   testClobberedPadPopDeadViaKnownExternAndRet();
   testClobberedPadPopLiveIntoUnknownExternKept();
   testClobberedPadOutgoingAndEscapeKept();
+  testClobberedFp80DoublePushEliminated();
+  testFp80DoublePushObservedBeforeFpStoreKept();
+  testClobberedPadInternalMustCallExternal();
+  testClobberedPadInternalPartialExternalKept();
+  testClobberedPadCoinductiveReclaimPopCycle();
+  testCoinductiveReclaimPopSameRegSaveKept();
+  testClobberedPadLoopBackedgeRealWriteKept();
+  testClobberedPadReusedSlotOverwrittenAtOtherCallsite();
+  testFp80DoublePushSharedLoadWithLiveThirdUserKeptSafe();
   testUnsupportedAbiSkipped();
   if (Failures != 0) {
     std::cerr << Failures << " failure(s)\n";
